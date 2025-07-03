@@ -128,7 +128,7 @@ class Emu3Processor(ProcessorMixin):
             - **input_ids** -- List of token ids to be fed to a model.
             - **image_size** -- List of image size of input images or generated images.
         """
-        assert mode in ('G', 'U', "IG", "VLA", "VLA_mm", "VLA_Video", "VLA2", "VLA2_Video", "INTERLEAVE"), "mode must be 'G' or 'U'."
+        assert mode in ('G', 'U', "IG", "VLA", "VLA_mm", "VLA_Video", "VLA2", "VLA2_Video", "INTERLEAVE", "Action_Expert"), "mode must be 'G' or 'U'."
         if isinstance(text, str):
             text = [text]
 
@@ -249,6 +249,27 @@ class Emu3Processor(ProcessorMixin):
                     prompt += gripper_prompt
                 # action 
                 prompt +=self.tokenizer.boa_token
+            elif mode == 'Action_Expert':
+                # Action Expert模式：构造 [Text/Image] [BOA] [5个dummy tokens] [EOA]
+                _, h, w = video_tokens[idx].shape
+                t = frames
+                context_frames = kwargs['context_frames']
+                video_prompt = self.format_video_prompt(video_tokens[idx], context_frames=context_frames)
+                prompt += (text_prompt + video_prompt) 
+                if gripper_tokens is not None:
+                    gripper_prompt = self.format_video_prompt(gripper_tokens, context_frames=context_frames)
+                    prompt += gripper_prompt
+                
+                # 添加BOA token
+                prompt += self.tokenizer.boa_token
+                
+                # 添加5个dummy tokens (使用pad token或特定的dummy token)
+                dummy_token = self.tokenizer.pad_token if self.tokenizer.pad_token is not None else self.tokenizer.unk_token
+                for _ in range(5):
+                    prompt += dummy_token
+                
+                # 添加EOA token
+                prompt += self.tokenizer.eoa_token
 
             prompt_list.append(prompt)
             size_list.append([h, w, t])

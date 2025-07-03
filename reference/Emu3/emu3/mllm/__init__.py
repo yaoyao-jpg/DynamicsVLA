@@ -21,7 +21,7 @@ from transformers.utils import (
 
 
 _import_structure = {
-    "configuration_emu3": ["Emu3Config", "Emu3MoEConfig"],
+    "configuration_emu3": ["Emu3Config", "Emu3MoEConfig", "Emu3Pi0Config"],
     "tokenization_emu3": ["Emu3Tokenizer"],
     "processing_emu3": ["Emu3Processor"],
 }
@@ -37,11 +37,12 @@ else:
         "Emu3PretrainedModel",
         "Emu3ForCausalLM",
         "Emu3MoE",
-        "Emu3Pi0"
+        "Emu3Pi0",
+        "Emu3QFormer"
     ]
 
 if TYPE_CHECKING:
-    from .configuration_emu3 import Emu3Config, Emu3MoEConfig
+    from .configuration_emu3 import Emu3Config, Emu3MoEConfig, Emu3Pi0Config
     from .tokenization_emu3 import Emu3Tokenizer
     from .processing_emu3 import Emu3Processor
 
@@ -56,7 +57,8 @@ if TYPE_CHECKING:
             Emu3PretrainedModel,
             Emu3ForCausalLM,
             Emu3MoE,
-            Emu3Pi0
+            Emu3Pi0,
+            Emu3QFormer
         )
 
 else:

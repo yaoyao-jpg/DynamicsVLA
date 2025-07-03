@@ -34,7 +34,9 @@ class FlowMatchingScheduler:
         if self.sample_method == "beta":
             # Sample from the Beta distribution and scale to [0, s]
             samples = self.distribution.sample((num_samples,))
-            timesteps = self.s * (1 - samples)  # Scale to [0, s]
+            # Scale to [0, s]
+            # timesteps = self.s * (1 - samples)
+            timesteps = self.s * samples
         else:
             # Sample uniformly in [0, s]
             timesteps = self.distribution.sample((num_samples,)) * self.s

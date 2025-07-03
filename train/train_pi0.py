@@ -98,26 +98,20 @@ class TrainingArguments(tf.TrainingArguments):
     eval_steps: Optional[int] = field(default=1000)     # 每 1000 step 验证一次
     per_device_eval_batch_size: Optional[int] = field(default=1)
     eval_accumulation_steps: Optional[int] = field(default=1)
-    # Pi0 specific training arguments (removed freeze_vision_encoder as it's not needed)
+    # Pi0 specific training arguments
     train_action_only: bool = field(default=False)
     action_loss_weight: float = field(default=10.0)
     action_sample_steps: int = field(default=10)
+    freeze_vlm: bool = field(default=False)  # 新增：是否冻结VLM参数
 
 def load_model(model_args, model_config, training_args):
-    # 加载预训练的 VLM（结构 + 权重）
-    pretrained_vlm, loading_info = Emu3MoE.from_pretrained(
-        model_args.model_name_or_path,
-        attn_implementation="flash_attention_2" if training_args.attn_type == "fa2" else None,
-        torch_dtype=torch.bfloat16 if training_args.bf16 else None,
-        output_loading_info=True
-    )
+    # 初始化 Pi0 模型
+    model = Emu3Pi0(config=model_config, pretrain_vlm_path = model_args.model_name_or_path)
 
-    print("Missing keys:", loading_info["missing_keys"])
-    print("Unexpected keys:", loading_info["unexpected_keys"])
-    print("Mismatched sizes:", loading_info.get("mismatched_keys", "N/A"))
-
-    # 使用正确结构初始化 Pi0 模型
-    model = Emu3Pi0(config=model_config, vlm=pretrained_vlm)
+    # 冻结VLM参数（如果指定）
+    if training_args.freeze_vlm:
+        print("Freezing VLM parameters...")
+        model.freeze_vlm()
 
     return model
 
@@ -167,7 +161,7 @@ def train():
 
     # Load Pi0 configuration
     pi0_config = Emu3Pi0Config.from_pretrained(model_args.model_config_path)
-    update_configs(pi0_config, training_args, ["image_area", "max_position_embeddings", "action_loss_weight", "action_sample_steps"])
+    update_configs(pi0_config, training_args, ["image_area", "max_position_embeddings", "action_loss_weight", "action_sample_steps", "freeze_vlm"])
     if training_args.bf16:
         pi0_config.torch_dtype = torch.bfloat16
         pi0_config.vlm_config.torch_dtype = torch.bfloat16

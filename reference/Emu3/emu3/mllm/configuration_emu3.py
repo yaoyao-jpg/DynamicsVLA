@@ -133,6 +133,7 @@ class Emu3Config(PretrainedConfig):
         num_hidden_layers: int = 32,
         num_attention_heads: int = 32,
         num_key_value_heads: Optional[int] = 8,
+        head_dim: Optional[int] = None,
         hidden_act: str = "silu",
         max_position_embeddings: int = 9216,
         initializer_range: float = 0.02,
@@ -161,6 +162,7 @@ class Emu3Config(PretrainedConfig):
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers
         self.num_attention_heads = num_attention_heads
+        self.head_dim = head_dim
 
         # for backward compatibility
         if num_key_value_heads is None:

@@ -8,7 +8,7 @@ NGPUS=8
 
 DATAPATH='/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_trainval.pkl'
 ACTION_TOKENIZER_PATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/pretrained_models/fast"
-EXP_NAME=train_navsim_790_pi0
+EXP_NAME=train_navsim_pi0_debug_test
 
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONPATH"
@@ -37,20 +37,21 @@ torchrun \
     --bf16 True \
     --tf32 True \
     --data_path ${DATAPATH} \
-    --max_steps 4000 \
+    --freeze_vlm True \
+    --max_steps 10000 \
     --dataloader_num_workers 12 \
     --lr_scheduler_type cosine_with_min_lr \
     --warmup_steps 50 \
-    --per_device_train_batch_size 1 \
+    --per_device_train_batch_size 12 \
     --frames 1 \
     --action_frames 8 \
-    --max_position_embeddings 2500 \
+    --max_position_embeddings 2400 \
     --seed 0 \
     --logging_steps 10 \
     --gradient_checkpointing True \
-    --gradient_accumulation_steps 3 \
+    --gradient_accumulation_steps 1 \
     --save_strategy steps \
-    --save_steps 20000 \
+    --save_steps 2000 \
     --eval_strategy no \
     --apply_loss_on_only_vision True \
     --apply_loss_on_only_action False \
@@ -66,12 +67,10 @@ torchrun \
     --train_action_only False \
     --action_loss_weight 1.0 \
     --action_sample_steps 10 \
-    --report_to tensorboard wandb \
-
-# /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/logs/train_navsim_790
+    --report_to tensorboard \
 
 # inference
-#torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_with_previous_action.py \
-#    --emu_hub logs/${EXP_NAME} \
-#    --output_dir logs/${EXP_NAME}/json_output \
-#    --train_meta_pkl /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_test.pkl
+torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_pi0.py \
+    --emu_hub logs/${EXP_NAME} \
+    --output_dir logs/${EXP_NAME}/json_output \
+    --train_meta_pkl /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_true_norm_test.pkl
