@@ -1905,7 +1905,15 @@ class Emu3Pi0(Emu3PreTrainedModel):
         self.train_action_only = getattr(config, 'train_action_only', True)
         self.action_loss_weight = getattr(config, 'action_loss_weight', 1.0)
         self.action_frames = getattr(config, 'action_frames', 8)
+        self.pre_action_frames = getattr(self.action_config, 'pre_action_frames', 3)
         self.action_sample_steps = getattr(config, 'action_sample_steps', 10)
+
+        state_input_dim = self.pre_action_frames * action_dim + 4  # 4 for cmd one-hot
+        self.state_projector = nn.Sequential(
+            nn.Linear(state_input_dim, action_hidden_size),
+            nn.SiLU(),
+            nn.Linear(action_hidden_size, action_hidden_size),
+        )
 
         self.action_projector = ActionProjector(action_dim, action_hidden_size, action_frames=self.action_frames)
         self.action_decoder = FinalLayer(action_hidden_size, action_dim)
@@ -1932,6 +1940,8 @@ class Emu3Pi0(Emu3PreTrainedModel):
     def forward(
             self,
             action: torch.Tensor,
+            pre_action: torch.Tensor,
+            cmd: torch.Tensor,
             input_ids: torch.LongTensor = None,
             attention_mask: Optional[torch.Tensor] = None,
             position_ids: Optional[torch.LongTensor] = None,
@@ -1989,11 +1999,17 @@ class Emu3Pi0(Emu3PreTrainedModel):
         tau_values = self.rf.sample_t(noise.shape[0]).to(noise.dtype).to(device)
         noisy_action = self.rf.add_noise(action, noise, tau_values)
 
-        action_seq_len = noisy_action.shape[1] # 8
+        action_frames_len = noisy_action.shape[1] # 8
         tau_emb = self.tau_emb(tau_values).to(noisy_action.dtype)
-        tau_emb_expanded = tau_emb.unsqueeze(1).expand(-1, action_seq_len, -1)
+        tau_emb_expanded = tau_emb.unsqueeze(1).expand(-1, action_frames_len, -1)
 
-        action_initial_hidden_states = self.action_projector(noisy_action, tau_emb_expanded)
+        action_hidden_states_no_state = self.action_projector(noisy_action, tau_emb_expanded)
+
+        state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
+        state_token_embedding = self.state_projector(state_input).unsqueeze(1)  # (bs, 1, h)
+
+        action_initial_hidden_states = torch.cat([state_token_embedding, action_hidden_states_no_state], dim=1)
+        action_seq_len = action_initial_hidden_states.shape[1]
 
         current_vlm_h = vlm_initial_hidden_states
         current_action_h = action_initial_hidden_states
@@ -2006,7 +2022,7 @@ class Emu3Pi0(Emu3PreTrainedModel):
 
         combined_attention_mask_4d = self.create_causal_style_attention_mask(
             vlm_seq_len, action_seq_len, attention_mask,
-            input_ids,  # 新增：需要input_ids来识别boa/eoa位置
+            input_ids,
             batch_size, device, current_vlm_h.dtype
         )
 
@@ -2047,7 +2063,7 @@ class Emu3Pi0(Emu3PreTrainedModel):
         final_vlm_hidden_states_for_lm_head = self.vlm.model.norm(current_vlm_h)
         final_action_hidden_for_decode = self.action_expert.norm(current_action_h)
 
-        velo_t_pred = self.action_decoder(final_action_hidden_for_decode, tau_emb_expanded)
+        velo_t_pred = self.action_decoder(final_action_hidden_for_decode[:, 1:, :], tau_emb_expanded)
 
         action_loss = F.mse_loss(noise - action, velo_t_pred)
 
@@ -2131,6 +2147,8 @@ class Emu3Pi0(Emu3PreTrainedModel):
     def sample_actions(
             self,
             input_ids: torch.LongTensor,
+            pre_action: torch.Tensor,
+            cmd: torch.Tensor,
             attention_mask: Optional[torch.Tensor] = None,
             position_ids: Optional[torch.LongTensor] = None,
             inputs_embeds: Optional[torch.FloatTensor] = None,
@@ -2144,6 +2162,8 @@ class Emu3Pi0(Emu3PreTrainedModel):
 
         Args:
             input_ids: Input token ids for the VLM.
+            pre_action: Past action sequence, used for state.
+            cmd: Command one-hot vector, used for state.
             attention_mask: Attention mask for input_ids.
             position_ids: Position ids for input_ids.
             inputs_embeds: Optional pre-computed VLM embeddings.
@@ -2174,6 +2194,9 @@ class Emu3Pi0(Emu3PreTrainedModel):
         # Initialize random noise for actions
         z = torch.randn(batch_size, _action_frames, _action_dim, device=device, dtype=vlm_initial_hidden_states.dtype)
 
+        state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
+        state_token_embedding = self.state_projector(state_input).unsqueeze(1)
+
         # Time stepping according to pi0 reference
         dt = -1.0 / _num_inference_steps
         dt_tensor = torch.tensor(dt, dtype=vlm_initial_hidden_states.dtype, device=device)
@@ -2191,7 +2214,8 @@ class Emu3Pi0(Emu3PreTrainedModel):
 
             tau_emb = self.tau_emb(t_tensor).to(z.dtype)  # t_tensor should be [batch_size]
             tau_emb_expanded = tau_emb.unsqueeze(1).expand(-1, _action_frames, -1)
-            current_action_h = self.action_projector(z, tau_emb_expanded)
+            action_hidden_states_no_state = self.action_projector(z, tau_emb_expanded)
+            current_action_h = torch.cat([state_token_embedding, action_hidden_states_no_state], dim=1)
 
             num_layers = len(self.vlm.model.layers)
 
@@ -2200,8 +2224,9 @@ class Emu3Pi0(Emu3PreTrainedModel):
                 vlm_position_ids_original = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
 
             vlm_attention_mask_for_combined = attention_mask
+            action_seq_len_with_state = current_action_h.shape[1]
             combined_attention_mask_4d = self.create_causal_style_attention_mask(
-                vlm_seq_len, _action_frames, vlm_attention_mask_for_combined,
+                vlm_seq_len, action_seq_len_with_state, vlm_attention_mask_for_combined,
                 input_ids,
                 batch_size, device, current_vlm_h.dtype
             )
@@ -2215,12 +2240,12 @@ class Emu3Pi0(Emu3PreTrainedModel):
                     vlm_position_ids_original,
                     combined_attention_mask_4d,
                     vlm_seq_len,
-                    _action_frames,
+                    action_seq_len_with_state,
                     batch_size,
                 )
 
             final_action_hidden_for_decode = self.action_expert.norm(current_action_h)
-            velo_t_pred = self.action_decoder(final_action_hidden_for_decode, tau_emb_expanded)
+            velo_t_pred = self.action_decoder(final_action_hidden_for_decode[:, 1:, :], tau_emb_expanded)
             # --- End of equivalent to denoise_step ---
 
             # Euler step: z_t = z_{t+dt} + dt * v(z_{t+dt}, t+dt)
@@ -2251,6 +2276,8 @@ class Emu3Pi0(Emu3PreTrainedModel):
             visualize: 是否生成可视化图片
             save_path: 可视化图片保存路径
         """
+        # 目前这个attention mask还需要修改，直接报错
+        raise NotImplementedError("Pi0-style attention mask is not implemented yet")
         total_seq_len = vlm_seq_len + action_seq_len
 
         # Initialize combined mask (additive, so 0 means attend, -inf means no attend)
@@ -2356,11 +2383,11 @@ class Emu3Pi0(Emu3PreTrainedModel):
         
         Attention Rules (Causal变体):
         - VLM全部 (Text/Image + Pre Action + Future Action): 全部causal attention（只能看到当前和之前的token），不能看到Action Expert
-        - Action Expert: 双向attention，能看到Text/Image + Pre Action，不能看到Future Action
+        - Action Expert: 双向attention，能看到Text/Image + Pre Action，不能看到Future Action (Future Action is defined as the content from the second BOA token onwards)
         
         序列组织：
         - VLM全部: [0, vlm_seq_len) - 全部causal
-        - Action Expert: [vlm_seq_len, vlm_seq_len + action_seq_len) - 双向，但只能看到Text/Image + Pre Action
+        - Action Expert: [vlm_seq_len, vlm_seq_len + action_seq_len) - 双向，但只能看到VLM中第二个BOA之前的内容
         
         Args:
             visualize: 是否生成可视化图片
@@ -2382,32 +2409,20 @@ class Emu3Pi0(Emu3PreTrainedModel):
         if vlm_attention_mask_original.dim() != 2:
             raise ValueError(f"vlm_attention_mask_original must be 2D, got {vlm_attention_mask_original.dim()}D")
 
-        # 找到boa和eoa位置（用于可视化和Action Expert访问控制）
-        vlm_ids = input_ids[:, :vlm_seq_len]  # [batch_size, vlm_seq_len]
+        vlm_ids = input_ids[:, :vlm_seq_len]
 
         # 检查每个样本是否包含BOA和EOA token
-        boa_exists = (vlm_ids == boa_token_id).any(dim=1)  # [batch_size]
-        eoa_exists = (vlm_ids == eoa_token_id).any(dim=1)  # [batch_size]
+        is_boa = (vlm_ids == boa_token_id)
+        boa_counts = is_boa.sum(dim=1)
+        assert torch.all(boa_counts == 2), f"Expected 2 BOA tokens per sample, but found counts: {boa_counts}"
 
-        assert boa_exists.all(), f"BOA token ({boa_token_id}) missing in some samples"
-        assert eoa_exists.all(), f"EOA token ({eoa_token_id}) missing in some samples"
+        # 找到第二个boa的位置
+        cumsum_boa = torch.cumsum(is_boa.float(), dim=1)
+        is_second_boa = (cumsum_boa == 2) & is_boa
+        second_boa_positions = torch.argmax(is_second_boa.float(), dim=1)  # [batch_size]
 
-        boa_positions = torch.argmax((vlm_ids == boa_token_id).float(), dim=1)  # [batch_size]
-        eoa_positions = torch.argmax((vlm_ids == eoa_token_id).float(), dim=1)  # [batch_size]
-
-        # 创建序列位置索引
-        seq_indices = torch.arange(vlm_seq_len, device=device).unsqueeze(0).expand(batch_size, -1)  # [B, VLM_S]
-
-        # Text/Image + Pre Action: [0, boa_pos) - 用于Action Expert访问控制
-        text_pre_mask = seq_indices < boa_positions.unsqueeze(1).expand(-1, vlm_seq_len)  # [B, VLM_S]
-
-        # Action Expert区域
-        action_expert_start = vlm_seq_len
-        action_expert_end = vlm_seq_len + action_seq_len
-
-        # 1. VLM全部内部: causal attention + padding （简化版本）
+        # 1. VLM全部内部: causal attention + padding
         vlm_valid = vlm_attention_mask_original.bool()  # [B, VLM_S] - 使用原始padding mask
-        # 创建causal mask: 只能看到当前和之前的
         vlm_seq_idx = torch.arange(vlm_seq_len, device=device).unsqueeze(0).unsqueeze(0)  # [1, 1, VLM_S]
         vlm_causal = vlm_seq_idx.transpose(1, 2) >= vlm_seq_idx  # [1, VLM_S, VLM_S] - causal mask
         vlm_attend = vlm_valid.unsqueeze(2) & vlm_valid.unsqueeze(1) & vlm_causal  # [B, VLM_S, VLM_S]
@@ -2418,15 +2433,27 @@ class Emu3Pi0(Emu3PreTrainedModel):
         )
 
         # 2. Action Expert 内部: 双向注意力
+        action_expert_start = vlm_seq_len
+        action_expert_end = vlm_seq_len + action_seq_len
         if action_seq_len > 0:
             combined_mask[:, :, action_expert_start:action_expert_end, action_expert_start:action_expert_end] = 0.0
 
-        # 3. Action Expert -> Text/Image + Pre Action (不能看到Future Action)
+        # 3. Action Expert -> VLM (只能看到第二个BOA之前的部分)
         if action_seq_len > 0:
-            text_pre_for_expert = text_pre_mask.unsqueeze(1).expand(-1, action_seq_len, -1)  # [B, A_S, VLM_S]
-            text_pre_for_expert = text_pre_for_expert.unsqueeze(1)  # [B, 1, A_S, VLM_S] 匹配combined_mask的维度
+            seq_indices = torch.arange(vlm_seq_len, device=device).unsqueeze(0)  # [1, VLM_S]
+            
+            # Action Expert can see VLM content before the second BOA token.
+            vlm_visible_to_action_expert_mask = seq_indices < second_boa_positions.unsqueeze(1)  # [B, VLM_S]
+            
+            # Also respect original padding
+            vlm_visible_to_action_expert_mask = vlm_visible_to_action_expert_mask & vlm_attention_mask_original.bool()
+
+            # Expand to fit the mask quadrant shape [B, 1, A_S, VLM_S]
+            vlm_visible_to_action_expert_mask = vlm_visible_to_action_expert_mask.unsqueeze(1).expand(-1, action_seq_len, -1)
+            vlm_visible_to_action_expert_mask = vlm_visible_to_action_expert_mask.unsqueeze(1)
+            
             combined_mask[:, :, action_expert_start:action_expert_end, :vlm_seq_len] = torch.where(
-                text_pre_for_expert,
+                vlm_visible_to_action_expert_mask,
                 torch.tensor(0.0, device=device, dtype=dtype),
                 torch.tensor(torch.finfo(dtype).min / 2, device=device, dtype=dtype)
             )
@@ -2523,10 +2550,20 @@ class Emu3QFormer(Emu3PreTrainedModel):
         action_dim = getattr(config, 'action_dim', 3)
         action_hidden_size = self.action_config.hidden_size
         self.action_frames = getattr(config, 'action_frames', 8)
+        self.pre_action_frames = getattr(self.action_config, 'pre_action_frames', 3)
 
         # Learnable queries for the action expert, similar to Q-Former
         self.action_queries = nn.Parameter(torch.zeros(1, self.action_frames, action_hidden_size))
         nn.init.normal_(self.action_queries, std=action_hidden_size**-0.5)
+
+        # State projector for pre_action and cmd
+        pre_action_dim = getattr(config, 'action_dim', 3)
+        state_input_dim = self.pre_action_frames * pre_action_dim + 4  # 4 for cmd one-hot
+        self.state_projector = nn.Sequential(
+            nn.Linear(state_input_dim, action_hidden_size),
+            nn.SiLU(),
+            nn.Linear(action_hidden_size, action_hidden_size),
+        )
 
         # Action decoder
         self.action_decoder = ActionDecoder(action_hidden_size, action_dim)
@@ -2551,6 +2588,8 @@ class Emu3QFormer(Emu3PreTrainedModel):
     def forward(
             self,
             action: torch.Tensor,
+            pre_action: torch.Tensor,
+            cmd: torch.Tensor,
             input_ids: torch.LongTensor = None,
             attention_mask: Optional[torch.Tensor] = None,
             position_ids: Optional[torch.LongTensor] = None,
@@ -2587,7 +2626,12 @@ class Emu3QFormer(Emu3PreTrainedModel):
         vlm_seq_len = vlm_initial_hidden_states.shape[1]
 
         # Initial action expert embeddings from learnable queries
-        action_initial_hidden_states = self.action_queries.expand(batch_size, -1, -1)
+        # Process state (pre_action + cmd) into a state token
+        state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
+        state_token_embedding = self.state_projector(state_input).unsqueeze(1) # (bs, 1, h)
+
+        action_queries_expanded = self.action_queries.expand(batch_size, -1, -1)
+        action_initial_hidden_states = torch.cat([state_token_embedding, action_queries_expanded], dim=1)
         action_seq_len = action_initial_hidden_states.shape[1]
 
         current_vlm_h = vlm_initial_hidden_states
@@ -2626,7 +2670,8 @@ class Emu3QFormer(Emu3PreTrainedModel):
 
         final_action_hidden_for_decode = self.action_expert.norm(current_action_h)
 
-        predicted_action = self.action_decoder(final_action_hidden_for_decode)
+        # Ignore the first token (state token) before decoding
+        predicted_action = self.action_decoder(final_action_hidden_for_decode[:, 1:, :])
 
         trajectory_loss = F.l1_loss(predicted_action, action)
 
@@ -2649,6 +2694,8 @@ class Emu3QFormer(Emu3PreTrainedModel):
     def sample_actions(
             self,
             input_ids: torch.LongTensor,
+            pre_action: torch.Tensor,
+            cmd: torch.Tensor,
             attention_mask: Optional[torch.Tensor] = None,
             position_ids: Optional[torch.LongTensor] = None,
             inputs_embeds: Optional[torch.FloatTensor] = None,
@@ -2660,6 +2707,8 @@ class Emu3QFormer(Emu3PreTrainedModel):
 
         Args:
             input_ids: Input token ids for the VLM.
+            pre_action: Past action sequence, used for state.
+            cmd: Command one-hot vector, used for state.
             attention_mask: Attention mask for input_ids.
             position_ids: Position ids for input_ids.
             inputs_embeds: Optional pre-computed VLM embeddings.
@@ -2686,7 +2735,11 @@ class Emu3QFormer(Emu3PreTrainedModel):
         vlm_seq_len = vlm_initial_hidden_states.shape[1]
 
         # Initial action expert embeddings from learnable queries
-        action_initial_hidden_states = self.action_queries.expand(batch_size, -1, -1)
+        state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
+        state_token_embedding = self.state_projector(state_input).unsqueeze(1)
+
+        action_queries_expanded = self.action_queries.expand(batch_size, -1, -1)
+        action_initial_hidden_states = torch.cat([state_token_embedding, action_queries_expanded], dim=1)
         action_seq_len = action_initial_hidden_states.shape[1]
 
         current_vlm_h = vlm_initial_hidden_states
@@ -2712,7 +2765,8 @@ class Emu3QFormer(Emu3PreTrainedModel):
             )
 
         final_action_hidden_for_decode = self.action_expert.norm(current_action_h)
-        predicted_action = self.action_decoder(final_action_hidden_for_decode)
+        # Ignore the state token from the output before decoding
+        predicted_action = self.action_decoder(final_action_hidden_for_decode[:, 1:, :])
 
         return predicted_action
 

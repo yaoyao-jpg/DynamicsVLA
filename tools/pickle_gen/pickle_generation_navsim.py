@@ -8,25 +8,25 @@ import yaml
 
 # project-specific imports
 from pyquaternion import Quaternion
-sys.path.append("/mnt/nvme0n1p1/yingyan.li/repo/OmniSim/tools/pickle_gen")
+
+sys.path.append("/data1/weisong.liu/ad-rl/VLA/tools/pickle_gen")
 from navsim_coor import StateSE2, convert_absolute_to_relative_se2_array, normalize_angle
 
-
-split = 'test' 
+split = 'test'
 scene_filter = 'navtest'
 # split = 'trainval'
 # scene_filter = 'navtrain'
 
 # --- 常量定义 ---
-WINDOW = 12       # 从 -3 … +8 共 12 帧
-CENTER_IDX = 3    # 当前帧在 window 中的索引
+WINDOW = 12  # 从 -3 … +8 共 12 帧
+CENTER_IDX = 3  # 当前帧在 window 中的索引
 
-logs_path     = f'/mnt/nvme0n1p1/yingyan.li/repo/OmniSim/data/navsim/navsim_logs/{split}'
-dataset_path  = "/mnt/nvme0n1p1/yingyan.li/repo/OmniSim/data/navsim/processed_data"
-output_path   = "/mnt/nvme0n1p1/yingyan.li/repo/OmniSim/data/navsim/processed_data/meta"
-vq_dir        = f"{dataset_path}/{split}_vq_codes"
-yaml_file     = f'data/navsim/processed_data/scene_files/scene_filter/{scene_filter}.yaml'
-output_file_name = f"navsim_emu_vla_true_norm_{split}.pkl"
+logs_path = f'/data1/weisong.liu/ad-rl/VLA/data/navsim/navsim_logs/{split}'
+dataset_path = "/data1/weisong.liu/ad-rl/VLA/data/navsim/drivegpt_process_data/navsim"
+output_path = "/data1/weisong.liu/ad-rl/VLA/data/navsim/drivegpt_process_data/navsim/meta"
+vq_dir = f"{dataset_path}/{split}_vq_codes"
+yaml_file = f'/data1/weisong.liu/ad-rl/VLA/data/navsim/drivegpt_process_data/navsim/scene_filter/{scene_filter}.yaml'
+output_file_name = f"navsim_emu_vla_true_norm_{split}_v2.pkl"
 
 os.makedirs(output_path, exist_ok=True)
 
@@ -76,8 +76,8 @@ for log_name in tqdm(os.listdir(logs_path), desc="Processing logs"):
         idxs = list(range(i - CENTER_IDX, i - CENTER_IDX + WINDOW))
         action_list = []
         for j in idxs:
-            if 0 <= j < num_frames-1:
-                dx, dy, dtheta = rel_all[j, j+1] #only relative
+            if 0 <= j < num_frames - 1:
+                dx, dy, dtheta = rel_all[j, j + 1]  # only relative
             else:
                 dx = dy = dtheta = 0.0
             action_list.append([float(dx), float(dy), float(dtheta)])
@@ -111,10 +111,10 @@ for log_name in tqdm(os.listdir(logs_path), desc="Processing logs"):
                 # local_ego_pose = rel_all[i, j].tolist()
 
                 # # text_local_ego_pose = f"Local ego car pose: x: {local_ego_pose[0]:.2f} m y: {local_ego_pose[1]:.2f} m yaw: {np.rad2deg(local_ego_pose[2]):.2f}."
-                # text_ego_velocity = f"Local ego car velocity: x: {ego_velocity[0]:.2f} m/s y: {ego_velocity[1]:.2f} m/s." 
+                # text_ego_velocity = f"Local ego car velocity: x: {ego_velocity[0]:.2f} m/s y: {ego_velocity[1]:.2f} m/s."
                 # text_ego_acceleration = f"Local ego car acceleration: x: {ego_acceleration[0]:.2f} m/s^2  y: {ego_acceleration[1]:.2f} m/s^2."
                 # text_ego_status = f"{text_ego_velocity} {text_ego_acceleration}"
-                
+
                 text = f"{text_driving_command}"
                 text_list.append(text)
             else:
@@ -130,19 +130,19 @@ result_file = []
 for token in tqdm(token_list, desc="Generating result_file"):
     info = scene_dict_all[token]
     result_file.append({
-        "text":   info["text_list"],                  # 可根据需求添加文本
-        "image":  info["image_vq_list"],  # WINDOW 长度列表
+        "text": info["text_list"],  # 可根据需求添加文本
+        "image": info["image_vq_list"],  # WINDOW 长度列表
         "action": info["relative_action_list"],
     })
 
 print(f"Total number of scenes: {len(result_file)}")
 
-
 # --- Phase 3: 归一化 action_list ---
-sys.path.append("/mnt/nvme0n1p1/yingyan.li/repo/OmniSim")
+sys.path.append("/data1/weisong.liu/ad-rl/VLA")
 from train.dataset.normalize_pi0 import RunningStats, save, load
+
 if split == 'trainval':
-    normalizer_path = f"/mnt/nvme0n1p1/yingyan.li/repo/OmniSim/configs/normalizer_navsim_{split}"
+    normalizer_path = f"/data1/weisong.liu/ad-rl/VLA/configs/normalizer_navsim_{split}_v2"
     os.makedirs(normalizer_path, exist_ok=True)
 
     # Initialize RunningStats
@@ -171,7 +171,7 @@ if split == 'trainval':
     save(normalizer_path, norm_stats_save)
 else:
     # 指定路径
-    norm_stats_path = "/mnt/nvme0n1p1/yingyan.li/repo/OmniSim/configs/normalizer_navsim_trainval"
+    norm_stats_path = "/data1/weisong.liu/ad-rl/VLA/configs/normalizer_navsim_trainval_v2"
     norm_stats = load(norm_stats_path)["libero"]
 
 # Normalize actions

@@ -12,12 +12,13 @@ from typing import List, Union
 from torch.utils.data import Dataset
 from PIL import Image
 import sys
+
 sys.path.append("/share/project/yuqi.wang/OmniSim")
 from models.tokenizer.action_tokenizer import ActionTokenizer
 from transformers import AutoModel, AutoImageProcessor, GenerationConfig, AutoProcessor
 from torch.utils.data import Subset
 
-    
+
 class Emu3SFTDataset(Dataset):
 
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
@@ -27,19 +28,19 @@ class Emu3SFTDataset(Dataset):
         # data args
         self.random_frame_sampling = args.random_frame_sampling
         self.raw_image = args.raw_image
-        
-        with open(args.data_path,'rb') as f:
+
+        with open(args.data_path, 'rb') as f:
             self.data = pickle.load(f)
-        
+
         if not self.random_frame_sampling:
-            self.data = list(self.sliding_window_sampling(self.data, interval=args.action_frames*args.frames))
-        
+            self.data = list(self.sliding_window_sampling(self.data, interval=args.action_frames * args.frames))
+
         self.tokenizer = tokenizer
         self.bov = tokenizer.encode(args.visual_token_pattern.format(token_id=0))[0]
         self.eov = tokenizer.encode(args.visual_token_pattern.format(token_id=args.codebook_size - 1))[0]
-        self.chat_template="You are a helpful assistant. USER: {image_prompt}{text_prompt}. ASSISTANT:"
-        self.gen_template="You are a powerful painter. USER: {text} ASSISTANT:{image}"
-        self.act_template="Action: {action_prompt}"
+        self.chat_template = "You are a helpful assistant. USER: {image_prompt}{text_prompt}. ASSISTANT:"
+        self.gen_template = "You are a powerful painter. USER: {text} ASSISTANT:{image}"
+        self.act_template = "Action: {action_prompt}"
         self.VL = args.VL
         self.cfg = False
         self.post_training = args.post_training
@@ -47,16 +48,16 @@ class Emu3SFTDataset(Dataset):
         # pretrain use
         if self.post_training:
             # self.dataset_fps = {'rt1':3, 'bridgev2':5, 'droid':15, '1x':1, 'calvin':5, 'libero':5}
-            self.dataset_fps = {'rt1':3, 'bridgev2':5, 'droid':15, '1x':1, 'kuka':3, 'calvin':5, 'libero':10}
+            self.dataset_fps = {'rt1': 3, 'bridgev2': 5, 'droid': 15, '1x': 1, 'kuka': 3, 'calvin': 5, 'libero': 10}
         else:
             self.dataset_fps = {}
         self.T = args.frames
         self.action_frames = args.action_frames
-        
+
         self.actions = args.actions
         self.actions_format = args.actions_format
 
-        self.use_gripper = args.use_gripper  
+        self.use_gripper = args.use_gripper
 
         self.video_format = args.video_format
 
@@ -75,7 +76,7 @@ class Emu3SFTDataset(Dataset):
 
     def __len__(self):
         return len(self.data)
-    
+
     def sliding_window_sampling(self, data, interval=5):
         """
         Implement sliding window sampling using a generator.
@@ -87,9 +88,9 @@ class Emu3SFTDataset(Dataset):
             for start_idx in range(0, T - interval + 1, 1):
                 yield {
                     'text': item['text'],
-                    'image': item['image'][start_idx:start_idx+interval],
-                    'action': item['action'][start_idx:start_idx+interval],
-                    'gripper_image': item['gripper_image'][start_idx:start_idx+interval],
+                    'image': item['image'][start_idx:start_idx + interval],
+                    'action': item['action'][start_idx:start_idx + interval],
+                    'gripper_image': item['gripper_image'][start_idx:start_idx + interval],
                 }
 
     def random_frames_to_tensor(self, img_list, T, action_prompt=None, gripper=None):
@@ -99,16 +100,18 @@ class Emu3SFTDataset(Dataset):
             self.image_tokenizer.eval()
             # Process raw images with VQ encoding
             selected_frames = [Image.open(img_path) for img_path in img_list[start_idx:start_idx + T]]
-            selected_frames = [self.image_processor(img, return_tensors="pt")["pixel_values"].squeeze(0) for img in selected_frames]
+            selected_frames = [self.image_processor(img, return_tensors="pt")["pixel_values"].squeeze(0) for img in
+                               selected_frames]
 
             tensor_frames = torch.stack(selected_frames, dim=0)
             with torch.no_grad():
                 image_code = self.image_tokenizer.encode(tensor_frames)
-            
+
             if gripper is not None and action_prompt is not None:
                 selected_actions = action_prompt[start_idx:start_idx + T]
                 selected_gripper = [Image.open(img_path) for img_path in gripper[start_idx:start_idx + T]]
-                selected_gripper = [self.image_processor(img, return_tensors="pt")["pixel_values"].squeeze(0) for img in selected_gripper]
+                selected_gripper = [self.image_processor(img, return_tensors="pt")["pixel_values"].squeeze(0) for img in
+                                    selected_gripper]
                 tensor_gripper = torch.stack(selected_gripper, dim=0)
                 with torch.no_grad():
                     gripper_code = self.image_tokenizer.encode(tensor_gripper)
@@ -134,14 +137,14 @@ class Emu3SFTDataset(Dataset):
                 tensor_gripper = [torch.from_numpy(frame) for frame in selected_gripper]
                 return tensor.squeeze(0), torch.stack(tensor_gripper, dim=1).squeeze(0)
         return tensor.squeeze(0)
-    
+
     def get_fps_for_path(self, image_tokens_path):
         for key in self.dataset_fps.keys():
             if key in image_tokens_path[0]:
                 return self.dataset_fps[key]
         # Default return value if no key matches
         return None  # or some default FPS value
-    
+
     def pad_tensor(self, tensor, max_length, pad_value):
         """Pads a tensor to a specified maximum length."""
         current_length = tensor.shape[-1]
@@ -170,7 +173,7 @@ class Emu3SFTDataset(Dataset):
         fps = self.get_fps_for_path(image_tokens_path)
         if fps is not None:
             self.action_frames = fps
-        
+
         if self.T > 1 and self.video_format == "interleave":
             if len(image_tokens_path) > self.T * self.action_frames:
                 frames_num = self.T * self.action_frames
@@ -178,16 +181,20 @@ class Emu3SFTDataset(Dataset):
                 frames_num = (len(image_tokens_path) // self.action_frames) * self.action_frames
         else:
             frames_num = self.action_frames if len(image_tokens_path) >= self.action_frames else len(image_tokens_path)
-        
+
         # use action information
         if self.actions:
-            action = scene["action"] 
+            action = scene["action"]
             if self.use_gripper:
                 gripper = scene["gripper_image"]
-                image_tokens, action_tokens, gripper_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num, action_prompt=action, gripper=gripper)
+                image_tokens, action_tokens, gripper_tokens = self.random_frames_to_tensor(image_tokens_path,
+                                                                                           frames_num,
+                                                                                           action_prompt=action,
+                                                                                           gripper=gripper)
             else:
-                image_tokens, action_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num, action_prompt=action)
-            
+                image_tokens, action_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num,
+                                                                           action_prompt=action)
+
             if self.video_format == "interleave":
                 if self.actions_format == "fast":
                     if isinstance(action_tokens, list):
@@ -198,7 +205,7 @@ class Emu3SFTDataset(Dataset):
                     action_ids = self.action_tokenizer(action_tokens)
                     self.last_vocab_idx = self.tokenizer.pad_token_id - 1
                     action_ids = [self.last_vocab_idx - torch.tensor(id) for id in action_ids]
-                    
+
                 else:
                     raise ValueError(f"Invalid actions_format: {self.actions_format}")
             else:
@@ -228,66 +235,69 @@ class Emu3SFTDataset(Dataset):
         else:
             if self.use_gripper:
                 gripper = scene["gripper_image"]
-                image_tokens, gripper_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num, gripper=gripper)
+                image_tokens, gripper_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num,
+                                                                            gripper=gripper)
             else:
-                image_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num) 
-        # video VLA
+                image_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num)
+                # video VLA
         if self.video_format == "interleave":
             text_prompt = self.tokenizer.bos_token + prompt
-            image_tokens = image_tokens[0::self.action_frames,...]
+            image_tokens = image_tokens[0::self.action_frames, ...]
             if self.use_gripper:
-                gripper_tokens = gripper_tokens[0::self.action_frames,...]
-            
+                gripper_tokens = gripper_tokens[0::self.action_frames, ...]
+
             sample_text = self.tokenizer(text_prompt, padding=False, return_token_type_ids=False, return_tensors="pt")
             sample_input_ids = sample_text["input_ids"][0]
             sample_attention_mask = sample_text["attention_mask"][0]
 
             labels = torch.full((self.tokenizer.model_max_length,), fill_value=-100, dtype=torch.long)
             for i in range(len(image_tokens)):
-                image_prompt = self.format_video_prompt(image_tokens[i:i+1])
+                image_prompt = self.format_video_prompt(image_tokens[i:i + 1])
                 if self.use_gripper:
-                    gripper_prompt = self.format_video_prompt(gripper_tokens[i:i+1])
+                    gripper_prompt = self.format_video_prompt(gripper_tokens[i:i + 1])
                     image_prompt += gripper_prompt
-                sample_img = self.tokenizer(image_prompt, padding=False, return_token_type_ids=False, return_tensors="pt")
+                sample_img = self.tokenizer(image_prompt, padding=False, return_token_type_ids=False,
+                                            return_tensors="pt")
                 image_input_ids = sample_img["input_ids"][0]
                 image_attention_mask = sample_img["attention_mask"][0]
                 if self.actions:
                     if self.actions_format == "fast":
-                        action_sample = self.wrap_action_sequence(action_ids[i].tolist()) 
-                        sample_input_ids = torch.cat([sample_input_ids, image_input_ids, action_sample], dim=-1)  
-                        sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask, torch.ones_like(action_sample, dtype=torch.long)], dim=-1) 
+                        action_sample = self.wrap_action_sequence(action_ids[i].tolist())
+                        sample_input_ids = torch.cat([sample_input_ids, image_input_ids, action_sample], dim=-1)
+                        sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask,
+                                                           torch.ones_like(action_sample, dtype=torch.long)], dim=-1)
                         action_start = len(sample_input_ids) - len(action_sample)
                         action_end = len(sample_input_ids)
-                        if self.args.apply_loss_on_only_action:  
+                        if self.args.apply_loss_on_only_action:
                             labels[action_start:action_end] = action_sample
                         else:  # Otherwise, fill both vision and action parts in the labels
-                            labels[action_start-len(image_input_ids):action_start] = image_input_ids  
-                            labels[action_start:action_end] = action_sample 
+                            labels[action_start - len(image_input_ids):action_start] = image_input_ids
+                            labels[action_start:action_end] = action_sample
                 else:
                     sample_input_ids = torch.cat([sample_input_ids, image_input_ids], dim=-1)
                     sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask], dim=-1)
-                    labels[len(sample_input_ids)-len(image_input_ids):len(sample_input_ids)] = image_input_ids
-            
+                    labels[len(sample_input_ids) - len(image_input_ids):len(sample_input_ids)] = image_input_ids
+
             sample = self.tokenizer.pad(
-                    {
-                        "input_ids": sample_input_ids,
-                        "attention_mask": sample_attention_mask,
-                        "labels": labels
-                    },
-                    padding="max_length",
-                    return_tensors="pt"
-                )
+                {
+                    "input_ids": sample_input_ids,
+                    "attention_mask": sample_attention_mask,
+                    "labels": labels
+                },
+                padding="max_length",
+                return_tensors="pt"
+            )
             for k, v in sample.items():
                 sample[k] = v.squeeze(0)
         # VLA Baseline (Img)
         else:
-            image_tokens = image_tokens[0:self.T,...]
+            image_tokens = image_tokens[0:self.T, ...]
             image_prompt = self.format_video_prompt(image_tokens)
 
             if self.use_gripper:
-                gripper_tokens = gripper_tokens[0:self.T,...]
+                gripper_tokens = gripper_tokens[0:self.T, ...]
                 gripper_prompt = self.format_video_prompt(gripper_tokens)
-                image_prompt = image_prompt + gripper_prompt  
+                image_prompt = image_prompt + gripper_prompt
 
             if self.VL:
                 p_prob_order = random.random()
@@ -295,10 +305,11 @@ class Emu3SFTDataset(Dataset):
                     input = self.tokenizer.bos_token + prompt + image_prompt + self.tokenizer.eos_token
                 else:
                     # input = self.tokenizer.bos_token + image_prompt + prompt
-                    input = self.tokenizer.bos_token + self.chat_template.format(image_prompt=image_prompt, text_prompt=prompt) + self.tokenizer.eos_token
+                    input = self.tokenizer.bos_token + self.chat_template.format(image_prompt=image_prompt,
+                                                                                 text_prompt=prompt) + self.tokenizer.eos_token
             else:
-                input = self.tokenizer.bos_token + prompt + image_prompt 
-            # 先不进行padding，后面统一padding
+                input = self.tokenizer.bos_token + prompt + image_prompt
+                # 先不进行padding，后面统一padding
             sample = self.tokenizer(
                 input,
                 padding=False,
@@ -309,7 +320,8 @@ class Emu3SFTDataset(Dataset):
 
             # only use vision loss
             if self.args.apply_loss_on_only_vision:
-                labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels, self.args.ignore_index)
+                labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels,
+                                     self.args.ignore_index)
 
             sample["labels"] = labels
             for k, v in sample.items():
@@ -327,19 +339,19 @@ class Emu3SFTDataset(Dataset):
 
                     action_labels = action_sample.clone()  # Clone action_sample for labels
                     sample["labels"] = torch.cat([sample["labels"], action_labels], dim=-1)
-                
+
                 # FAST
                 elif self.actions_format == "fast":
                     if self.args.apply_loss_on_only_action:
                         sample['labels'] = torch.full_like(sample['labels'], self.args.ignore_index)
                     sample = self.append_action_to_sample(sample, action_ids)
-                
+
                 # Flow Matching
                 elif self.actions_format == "continuous":
                     boa_token_id = self.tokenizer.encode(self.tokenizer.boa_token)[0]
                     sample = self.append_boa_to_sample(sample, [boa_token_id])
                     sample["action"] = action_continuous
-            
+
             # finally, do padding
             sample = self.tokenizer.pad(
                 sample,
@@ -351,7 +363,8 @@ class Emu3SFTDataset(Dataset):
                 sample[k] = v.squeeze(0)
 
             if "labels" in sample:
-                sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length, self.args.ignore_index)
+                sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length,
+                                                   self.args.ignore_index)
         return sample
 
     def append_action_to_sample(self, sample, action_ids):
@@ -361,17 +374,19 @@ class Emu3SFTDataset(Dataset):
         action_sample = self.wrap_action_sequence(action_ids)
         action_mask = torch.ones_like(action_sample, dtype=torch.long)
 
-        for key, value in zip(["input_ids", "attention_mask", "labels"], [action_sample, action_mask, action_sample.clone()]):
+        for key, value in zip(["input_ids", "attention_mask", "labels"],
+                              [action_sample, action_mask, action_sample.clone()]):
             sample[key] = torch.cat([sample[key], value], dim=-1)
 
         return sample
-    
+
     def append_boa_to_sample(self, sample, action_ids):
 
         action_sample = torch.tensor(action_ids, dtype=torch.long)
         action_mask = torch.ones_like(action_sample, dtype=torch.long)
 
-        for key, value in zip(["input_ids", "attention_mask", "labels"], [action_sample, action_mask, action_sample.clone()]):
+        for key, value in zip(["input_ids", "attention_mask", "labels"],
+                              [action_sample, action_mask, action_sample.clone()]):
             sample[key] = torch.cat([sample[key], value], dim=-1)
 
         return sample
@@ -394,7 +409,7 @@ class Emu3SFTDataset(Dataset):
         # Wrap the action sequence
         # wrapped_action = [action_begin] + action_ids + [action_end] + [eos]
         wrapped_action = [action_begin] + action_ids + [action_end]
-        
+
         # Convert to a PyTorch tensor
         return torch.tensor(wrapped_action, dtype=torch.long)
 
@@ -404,12 +419,12 @@ class Emu3SFTDataset(Dataset):
         videostr = self.to_videostr(video_tokens)
 
         video_prompt = (
-            self.tokenizer.boi_token +
-            f"{frames}*{h}*{w}" +  # 视频的帧数、高度和宽度
-            self.tokenizer.img_token +  # 视频开始标记
-            videostr +
-            self.tokenizer.eof_token +
-            self.tokenizer.eoi_token
+                self.tokenizer.boi_token +
+                f"{frames}*{h}*{w}" +  # 视频的帧数、高度和宽度
+                self.tokenizer.img_token +  # 视频开始标记
+                videostr +
+                self.tokenizer.eof_token +
+                self.tokenizer.eoi_token
         )
 
         return video_prompt
@@ -426,19 +441,18 @@ class Emu3SFTDataset(Dataset):
         videostr = self.tokenizer.eof_token.join(frame_str_list)
         return videostr
 
-
     def format_image_prompt(self, image_tokens):
         h, w = image_tokens.shape
         imgstr = self.to_imgstr(image_tokens)
 
         image_prompt = (
-            self.tokenizer.boi_token +
-            f"{h}*{w}" +
-            self.tokenizer.img_token +
-            imgstr +
-            self.tokenizer.eol_token +
-            self.tokenizer.eof_token +
-            self.tokenizer.eoi_token
+                self.tokenizer.boi_token +
+                f"{h}*{w}" +
+                self.tokenizer.img_token +
+                imgstr +
+                self.tokenizer.eol_token +
+                self.tokenizer.eof_token +
+                self.tokenizer.eoi_token
         )
 
         return image_prompt
@@ -456,7 +470,7 @@ class Emu3SFTDataset(Dataset):
         return imgstr
 
 
-class Emu3WorldModelDataset(Emu3SFTDataset):    
+class Emu3WorldModelDataset(Emu3SFTDataset):
 
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
         super().__init__(args, tokenizer=tokenizer)
@@ -494,7 +508,7 @@ class Emu3WorldModelDataset(Emu3SFTDataset):
 
         if fps is not None:
             self.action_frames = fps
-        
+
         if self.T > 1 and self.video_format == "interleave":
             if len(image_tokens_path) > self.T * self.action_frames:
                 frames_num = self.T * self.action_frames
@@ -502,66 +516,69 @@ class Emu3WorldModelDataset(Emu3SFTDataset):
                 frames_num = (len(image_tokens_path) // self.action_frames) * self.action_frames
         else:
             frames_num = self.action_frames if len(image_tokens_path) >= self.action_frames else len(image_tokens_path)
-        
+
         if self.use_gripper and "gripper_image" in scene:
             gripper = scene["gripper_image"]
             image_tokens, gripper_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num, gripper=gripper)
         else:
-            image_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num) 
-        
-        # video VLA
+            image_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num)
+
+            # video VLA
         if self.video_format == "interleave":
             text_prompt = self.tokenizer.bos_token + prompt
-            image_tokens = image_tokens[0::self.action_frames,...]
+            image_tokens = image_tokens[0::self.action_frames, ...]
             if self.use_gripper and "gripper_image" in scene:
-                gripper_tokens = gripper_tokens[0::self.action_frames,...]
-            
+                gripper_tokens = gripper_tokens[0::self.action_frames, ...]
+
             sample_text = self.tokenizer(text_prompt, padding=False, return_token_type_ids=False, return_tensors="pt")
             sample_input_ids = sample_text["input_ids"][0]
             sample_attention_mask = sample_text["attention_mask"][0]
 
             labels = torch.full((self.tokenizer.model_max_length,), fill_value=-100, dtype=torch.long)
             for i in range(len(image_tokens)):
-                image_prompt = self.format_video_prompt(image_tokens[i:i+1])
+                image_prompt = self.format_video_prompt(image_tokens[i:i + 1])
                 if self.use_gripper and "gripper_image" in scene:
-                    gripper_prompt = self.format_video_prompt(gripper_tokens[i:i+1])
+                    gripper_prompt = self.format_video_prompt(gripper_tokens[i:i + 1])
                     image_prompt += gripper_prompt
-                sample_img = self.tokenizer(image_prompt, padding=False, return_token_type_ids=False, return_tensors="pt")
+                sample_img = self.tokenizer(image_prompt, padding=False, return_token_type_ids=False,
+                                            return_tensors="pt")
                 image_input_ids = sample_img["input_ids"][0]
                 image_attention_mask = sample_img["attention_mask"][0]
-                
+
                 sample_input_ids = torch.cat([sample_input_ids, image_input_ids], dim=-1)
                 sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask], dim=-1)
-                labels[len(sample_input_ids)-len(image_input_ids):len(sample_input_ids)] = image_input_ids
-            
+                labels[len(sample_input_ids) - len(image_input_ids):len(sample_input_ids)] = image_input_ids
+
             if self.args.apply_loss_on_only_vision:
-                labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels, self.args.ignore_index)
-            
+                labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels,
+                                     self.args.ignore_index)
+
             sample = self.tokenizer.pad(
-                    {
-                        "input_ids": sample_input_ids,
-                        "attention_mask": sample_attention_mask,
-                        "labels": labels
-                    },
-                    padding="max_length",
-                    return_tensors="pt"
-                )
+                {
+                    "input_ids": sample_input_ids,
+                    "attention_mask": sample_attention_mask,
+                    "labels": labels
+                },
+                padding="max_length",
+                return_tensors="pt"
+            )
             for k, v in sample.items():
                 sample[k] = v.squeeze(0)
-        
+
         else:
             raise NotImplementedError("Only interleave video format is supported for world model dataset.")
 
         return sample
-    
-class Emu3RealRobotDataset(Emu3SFTDataset):    
+
+
+class Emu3RealRobotDataset(Emu3SFTDataset):
 
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
         super().__init__(args, tokenizer=tokenizer)
-        self.use_views = ['cam_high','cam_left_wrist','cam_right_wrist']
-    
+        self.use_views = ['cam_high', 'cam_left_wrist', 'cam_right_wrist']
+
     def random_frames_to_tensor(self, img_list, T, action_prompt=None, wrist=None):
-        
+
         start_idx = random.randint(0, len(img_list) - T)
 
         selected_frames = [np.load(img_path) for img_path in img_list[start_idx:start_idx + T]]
@@ -580,7 +597,7 @@ class Emu3RealRobotDataset(Emu3SFTDataset):
         tensor_wrist_right = torch.stack(select_wrist_right, dim=1)
 
         return tensor.squeeze(0), tensor_wrist_left.squeeze(0), tensor_wrist_right.squeeze(0), selected_actions
-    
+
     def __getitem__(self, index: int):
 
         scene = self.data[index]
@@ -588,7 +605,7 @@ class Emu3RealRobotDataset(Emu3SFTDataset):
         prompt = scene["text"]
 
         image_tokens_path = scene["cam_high"]
-        
+
         if self.T > 1 and self.video_format == "interleave":
             if len(image_tokens_path) > self.T * self.action_frames:
                 frames_num = self.T * self.action_frames
@@ -596,12 +613,13 @@ class Emu3RealRobotDataset(Emu3SFTDataset):
                 frames_num = (len(image_tokens_path) // self.action_frames) * self.action_frames
         else:
             frames_num = self.action_frames if len(image_tokens_path) >= self.action_frames else len(image_tokens_path)
-        
+
         # use action information
         if self.actions:
-            action = scene["action"] 
-            image_tokens, wrist_left_token, wrist_right_token, action_tokens= self.random_frames_to_tensor(image_tokens_path, frames_num, action_prompt=action, wrist=scene)
-            
+            action = scene["action"]
+            image_tokens, wrist_left_token, wrist_right_token, action_tokens = self.random_frames_to_tensor(
+                image_tokens_path, frames_num, action_prompt=action, wrist=scene)
+
             if self.video_format == "interleave":
                 if self.actions_format == "fast":
                     if isinstance(action_tokens, list):
@@ -612,7 +630,7 @@ class Emu3RealRobotDataset(Emu3SFTDataset):
                     action_ids = self.action_tokenizer(action_tokens)
                     self.last_vocab_idx = self.tokenizer.pad_token_id - 1
                     action_ids = [self.last_vocab_idx - torch.tensor(id) for id in action_ids]
-                    
+
                 else:
                     raise ValueError(f"Invalid actions_format: {self.actions_format}")
             else:
@@ -636,67 +654,69 @@ class Emu3RealRobotDataset(Emu3SFTDataset):
                     raise ValueError(f"Invalid actions_format: {self.actions_format}")
         else:
             raise ValueError("Action information is required for this dataset.")
-        
+
         # video VLA
         if self.video_format == "interleave":
             text_prompt = self.tokenizer.bos_token + prompt
-            image_tokens = image_tokens[0::self.action_frames,...]
+            image_tokens = image_tokens[0::self.action_frames, ...]
             if self.use_gripper:
-                gripper_tokens = gripper_tokens[0::self.action_frames,...]
-            
+                gripper_tokens = gripper_tokens[0::self.action_frames, ...]
+
             sample_text = self.tokenizer(text_prompt, padding=False, return_token_type_ids=False, return_tensors="pt")
             sample_input_ids = sample_text["input_ids"][0]
             sample_attention_mask = sample_text["attention_mask"][0]
 
             labels = torch.full((self.tokenizer.model_max_length,), fill_value=-100, dtype=torch.long)
             for i in range(len(image_tokens)):
-                image_prompt = self.format_video_prompt(image_tokens[i:i+1])
+                image_prompt = self.format_video_prompt(image_tokens[i:i + 1])
                 if self.use_gripper:
-                    gripper_prompt = self.format_video_prompt(gripper_tokens[i:i+1])
+                    gripper_prompt = self.format_video_prompt(gripper_tokens[i:i + 1])
                     image_prompt += gripper_prompt
-                sample_img = self.tokenizer(image_prompt, padding=False, return_token_type_ids=False, return_tensors="pt")
+                sample_img = self.tokenizer(image_prompt, padding=False, return_token_type_ids=False,
+                                            return_tensors="pt")
                 image_input_ids = sample_img["input_ids"][0]
                 image_attention_mask = sample_img["attention_mask"][0]
                 if self.actions:
                     if self.actions_format == "fast":
-                        action_sample = self.wrap_action_sequence(action_ids[i].tolist()) 
-                        sample_input_ids = torch.cat([sample_input_ids, image_input_ids, action_sample], dim=-1)  
-                        sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask, torch.ones_like(action_sample, dtype=torch.long)], dim=-1) 
+                        action_sample = self.wrap_action_sequence(action_ids[i].tolist())
+                        sample_input_ids = torch.cat([sample_input_ids, image_input_ids, action_sample], dim=-1)
+                        sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask,
+                                                           torch.ones_like(action_sample, dtype=torch.long)], dim=-1)
                         action_start = len(sample_input_ids) - len(action_sample)
                         action_end = len(sample_input_ids)
-                        if self.args.apply_loss_on_only_action:  
+                        if self.args.apply_loss_on_only_action:
                             labels[action_start:action_end] = action_sample
                         else:  # Otherwise, fill both vision and action parts in the labels
-                            labels[action_start-len(image_input_ids):action_start] = image_input_ids  
-                            labels[action_start:action_end] = action_sample 
+                            labels[action_start - len(image_input_ids):action_start] = image_input_ids
+                            labels[action_start:action_end] = action_sample
                 else:
                     sample_input_ids = torch.cat([sample_input_ids, image_input_ids], dim=-1)
                     sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask], dim=-1)
-                    labels[len(sample_input_ids)-len(image_input_ids):len(sample_input_ids)] = image_input_ids
-            
+                    labels[len(sample_input_ids) - len(image_input_ids):len(sample_input_ids)] = image_input_ids
+
             sample = self.tokenizer.pad(
-                    {
-                        "input_ids": sample_input_ids,
-                        "attention_mask": sample_attention_mask,
-                        "labels": labels
-                    },
-                    padding="max_length",
-                    return_tensors="pt"
-                )
+                {
+                    "input_ids": sample_input_ids,
+                    "attention_mask": sample_attention_mask,
+                    "labels": labels
+                },
+                padding="max_length",
+                return_tensors="pt"
+            )
             for k, v in sample.items():
                 sample[k] = v.squeeze(0)
         # VLA Baseline (Img)
         else:
-            image_tokens = image_tokens[0:self.T,...]
+            image_tokens = image_tokens[0:self.T, ...]
             image_prompt = self.format_video_prompt(image_tokens)
 
-            wrist_left_tokens = wrist_left_token[0:self.T,...]
-            wrist_right_tokens = wrist_right_token[0:self.T,...]
+            wrist_left_tokens = wrist_left_token[0:self.T, ...]
+            wrist_right_tokens = wrist_right_token[0:self.T, ...]
             wrist_left_prompt = self.format_video_prompt(wrist_left_tokens)
             wrist_right_prompt = self.format_video_prompt(wrist_right_tokens)
             image_prompt = image_prompt + wrist_left_prompt + wrist_right_prompt
-            
-            input = self.tokenizer.bos_token + prompt + image_prompt 
+
+            input = self.tokenizer.bos_token + prompt + image_prompt
 
             sample = self.tokenizer(
                 input,
@@ -708,7 +728,8 @@ class Emu3RealRobotDataset(Emu3SFTDataset):
 
             # only use vision loss
             if self.args.apply_loss_on_only_vision:
-                labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels, self.args.ignore_index)
+                labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels,
+                                     self.args.ignore_index)
 
             sample["labels"] = labels
             for k, v in sample.items():
@@ -726,19 +747,19 @@ class Emu3RealRobotDataset(Emu3SFTDataset):
 
                     action_labels = action_sample.clone()  # Clone action_sample for labels
                     sample["labels"] = torch.cat([sample["labels"], action_labels], dim=-1)
-                
+
                 # FAST
                 elif self.actions_format == "fast":
                     if self.args.apply_loss_on_only_action:
                         sample['labels'] = torch.full_like(sample['labels'], self.args.ignore_index)
                     sample = self.append_action_to_sample(sample, action_ids)
-                
+
                 # Flow Matching
                 elif self.actions_format == "continuous":
                     boa_token_id = self.tokenizer.encode(self.tokenizer.boa_token)[0]
                     sample = self.append_boa_to_sample(sample, [boa_token_id])
                     sample["action"] = action_continuous
-            
+
             # finally, do padding
             sample = self.tokenizer.pad(
                 sample,
@@ -750,12 +771,13 @@ class Emu3RealRobotDataset(Emu3SFTDataset):
                 sample[k] = v.squeeze(0)
 
             if "labels" in sample:
-                sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length, self.args.ignore_index)
+                sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length,
+                                                   self.args.ignore_index)
 
         return sample
 
 
-class Emu3DrivingDataset(Emu3SFTDataset):    
+class Emu3DrivingDataset(Emu3SFTDataset):
 
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
         super().__init__(args, tokenizer=tokenizer)
@@ -774,11 +796,11 @@ class Emu3DrivingDataset(Emu3SFTDataset):
         selected_frames = []
 
         for image_path in img_list[start_idx:start_idx + 1]:
-            if not image_path.startswith("/mnt"): #lidar
+            if not image_path.startswith("/mnt"):  # lidar
                 real_image_path = os.path.join(self.local_prefix, image_path)
             else:
                 real_image_path = image_path.replace(self.pickle_raw_prefix, self.local_prefix)
-            
+
             frame_data = np.load(real_image_path)
             if len(frame_data.shape) == 2:
                 frame_data = np.expand_dims(frame_data, axis=0)
@@ -819,7 +841,7 @@ class Emu3DrivingDataset(Emu3SFTDataset):
             frames_num = self.action_frames if len(image_tokens_path) >= self.action_frames else len(image_tokens_path)
 
         do_flip = self.use_flip and self.rng.random() < 0.5
-        
+
         action = scene["action"]
         if do_flip:
             action = action.copy()
@@ -827,14 +849,18 @@ class Emu3DrivingDataset(Emu3SFTDataset):
 
         if self.use_only_lidar:
             image_tokens_path = scene["lidar"]
-            image_tokens, action_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num, action_prompt=action, do_flip=do_flip)
+            image_tokens, action_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num,
+                                                                       action_prompt=action, do_flip=do_flip)
         elif self.use_lidar_and_image:
-            image_tokens, action_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num, action_prompt=action, do_flip=do_flip)
-            
+            image_tokens, action_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num,
+                                                                       action_prompt=action, do_flip=do_flip)
+
             lidar_tokens_path = scene["lidar"]
-            lidar_tokens, action_tokens = self.random_frames_to_tensor(lidar_tokens_path, frames_num, action_prompt=action, do_flip=do_flip)
+            lidar_tokens, action_tokens = self.random_frames_to_tensor(lidar_tokens_path, frames_num,
+                                                                       action_prompt=action, do_flip=do_flip)
         else:
-            image_tokens, action_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num, action_prompt=action, do_flip=do_flip)
+            image_tokens, action_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num,
+                                                                       action_prompt=action, do_flip=do_flip)
 
         if self.actions_format == "fast":
             if isinstance(action_tokens, list):
@@ -855,7 +881,7 @@ class Emu3DrivingDataset(Emu3SFTDataset):
         else:
             image_prompt = self.format_video_prompt(image_tokens)
             input = self.tokenizer.bos_token + prompt + image_prompt
-        
+
         sample = self.tokenizer(
             input,
             padding=False,
@@ -866,7 +892,8 @@ class Emu3DrivingDataset(Emu3SFTDataset):
         labels = sample["input_ids"]
 
         if self.args.apply_loss_on_only_vision:
-            labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels, self.args.ignore_index)
+            labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels,
+                                 self.args.ignore_index)
 
         sample["labels"] = labels
         for k, v in sample.items():
@@ -880,9 +907,11 @@ class Emu3DrivingDataset(Emu3SFTDataset):
 
             # previous_action_sample = self.wrap_action_sequence(previous_action_ids)
             previous_action_mask = torch.ones_like(previous_action_sample, dtype=torch.long)
-            previous_action_label = torch.full_like(previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+            previous_action_label = torch.full_like(previous_action_sample, fill_value=self.args.ignore_index,
+                                                    dtype=torch.long)
 
-            for key, value in zip(["input_ids", "attention_mask", "labels"], [previous_action_sample, previous_action_mask, previous_action_label]):
+            for key, value in zip(["input_ids", "attention_mask", "labels"],
+                                  [previous_action_sample, previous_action_mask, previous_action_label]):
                 sample[key] = torch.cat([sample[key], value], dim=-1)
 
         if self.actions_format == "fast":
@@ -900,6 +929,195 @@ class Emu3DrivingDataset(Emu3SFTDataset):
             sample[k] = v.squeeze(0)
 
         if "labels" in sample:
-            sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length, self.args.ignore_index)
+            sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length,
+                                               self.args.ignore_index)
+
+        return sample
+
+
+class Emu3DrivingVAVADataset(Emu3SFTDataset):
+
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
+        super().__init__(args, tokenizer=tokenizer)
+        self.pre_action_frames = args.pre_action_frames  # 3
+        self.use_previous_actions = args.use_previous_actions  # 8
+        self.cur_idx = args.cur_frame_idx # 3
+        self.use_flip = args.use_flip
+        self.rng = random.Random(args.seed if hasattr(args, 'seed') else 42)
+        # 原始类别列表
+        self.text_name_list = [
+            "go left",
+            "go straight",
+            "go right",
+            "unknown",
+        ]
+
+        # 生成 {str: one-hot tensor} 映射
+        self.prompt2vec = {
+            name: F.one_hot(torch.tensor(i), num_classes=len(self.text_name_list)).float()
+            for i, name in enumerate(self.text_name_list)
+        }
+
+    def random_frames_to_tensor(self, img_list, T, num_frames, action_prompt=None, gripper=None, do_flip=False):
+        start_idx = self.cur_idx # 3
+        selected_frames = []
+
+        for image_path in img_list[start_idx - 2 * (num_frames - 1):start_idx + 1:2]:  # ✅修改
+            if do_flip:
+                image_path = image_path.replace("/trainval_vq_codes/", "/trainval_vq_codes_flip/")
+            real_image_path = image_path.replace("/home/yingyan.li/repo/VLA_Emu_Huawei", "/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei")
+            selected_frames.append(np.load(real_image_path).reshape(1, 18, 32))
+
+        tensor_frames = [torch.from_numpy(frame) for frame in selected_frames]
+        img_tensor = torch.stack(tensor_frames, dim=1)
+
+        selected_actions = np.array(action_prompt[start_idx:start_idx + T])
+        return img_tensor.squeeze(0), selected_actions
+
+    def train_test_split(self, test_size=0.05, seed=42):
+        total_size = len(self.data)
+        indices = np.arange(total_size)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(indices)
+
+        split = int(total_size * (1 - test_size))
+        train_indices = indices[:split]
+        val_indices = indices[split:]
+
+        train_set = Subset(self, train_indices)
+        val_set = Subset(self, val_indices)
+        return {"train": train_set, "test": val_set}
+
+    def __getitem__(self, index: int):
+        scene = self.data[index]
+        prompt = scene["text"][self.cur_idx]
+        image_tokens_path = scene["image"]
+
+        pre_prompt = scene["pre_1s_text"][self.cur_idx]
+        pre_image_tokens_path = scene["pre_1s_image"]
+
+        if self.T > 1 and self.video_format == "interleave":
+            if len(image_tokens_path) > self.T * self.action_frames:
+                frames_num = self.T * self.action_frames
+            else:
+                frames_num = (len(image_tokens_path) // self.action_frames) * self.action_frames
+        else:
+            frames_num = self.action_frames if len(image_tokens_path) >= self.action_frames else len(image_tokens_path)
+
+        do_flip = self.use_flip and self.rng.random() < 0.5
+
+        if self.actions:
+            action = scene["action"]
+            pre_action = scene["pre_1s_action"]
+            if do_flip:
+                action = action.copy()
+                action[:, 1:] *= -1
+            image_tokens, action_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num, self.T, action_prompt=action, do_flip=do_flip)
+            # the first action just need two waypoints
+            pre_image_tokens, pre_action_tokens = self.random_frames_to_tensor(pre_image_tokens_path, 2, self.T, action_prompt=pre_action, do_flip=do_flip)
+            pre_action_tokens = np.array(pre_action_tokens)
+
+        if self.actions_format == "fast":
+            if isinstance(action_tokens, list):
+                tensor_list = [torch.tensor(item).unsqueeze(0) for item in action_tokens]
+                action_tokens = torch.cat(tensor_list, dim=0)
+
+                pre_tensor_list = [torch.tensor(item).unsqueeze(0) for item in pre_action_tokens]
+                pre_action_tokens = torch.cat(pre_tensor_list, dim=0)
+            self.last_vocab_idx = self.tokenizer.pad_token_id - 1
+            action_ids = self.action_tokenizer(action_tokens)[0]
+            action_ids = [self.last_vocab_idx - id for id in action_ids]
+
+            pre_action_ids = self.action_tokenizer(pre_action_tokens)[0]
+            pre_action_ids = [self.last_vocab_idx - id for id in pre_action_ids]
+
+        image_prompt = self.format_video_prompt(image_tokens)
+        # current image prompt don`t need bos_token`
+        input = prompt + image_prompt
+
+        pre_image_prompt = self.format_video_prompt(pre_image_tokens)
+        pre_input = self.tokenizer.bos_token + pre_prompt + pre_image_prompt
+
+        sample = self.tokenizer(
+            input,
+            padding=False,
+            return_token_type_ids=False,
+            return_tensors="pt",
+        )
+        labels = sample["input_ids"]
+
+        if self.args.apply_loss_on_only_vision:
+            labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels, self.args.ignore_index)
+
+        sample["labels"] = labels
+        for k, v in sample.items():
+            sample[k] = v.squeeze(0)
+
+        pre_sample = self.tokenizer(
+            pre_input,
+            padding=False,
+            return_token_type_ids=False,
+            return_tensors="pt",
+        )
+        pre_labels = pre_sample["input_ids"]
+
+        if self.args.apply_loss_on_only_vision:
+            pre_labels = torch.where(torch.logical_and(pre_labels >= self.bov, pre_labels <= self.eov), pre_labels, self.args.ignore_index)
+        pre_sample["labels"] = pre_labels
+        for k, v in pre_sample.items():
+            pre_sample[k] = v.squeeze(0)
+
+        if self.actions:
+            if self.use_previous_actions:
+                previous_actions = action[0:self.cur_idx]
+                previous_action_ids = self.action_tokenizer(previous_actions)[0]
+                previous_action_ids = [self.last_vocab_idx - id for id in previous_action_ids]
+                previous_action_sample = torch.tensor(previous_action_ids, dtype=torch.long)
+                previous_action_mask = torch.ones_like(previous_action_sample, dtype=torch.long)
+                previous_action_label = torch.full_like(previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+                pre_previous_actions = np.array(pre_action[0:self.cur_idx])
+                pre_previous_action_ids = self.action_tokenizer(pre_previous_actions)[0]
+                pre_previous_action_ids = [self.last_vocab_idx - id for id in pre_previous_action_ids]
+                pre_previous_action_sample = torch.tensor(pre_previous_action_ids, dtype=torch.long)
+                pre_previous_action_mask = torch.ones_like(pre_previous_action_sample, dtype=torch.long)
+                pre_previous_action_label = torch.full_like(pre_previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+                for key, value in zip(["input_ids", "attention_mask", "labels"],
+                                      [previous_action_sample, previous_action_mask, previous_action_label]):
+                    sample[key] = torch.cat([sample[key], value], dim=-1)
+
+                for key, value in zip(["input_ids", "attention_mask", "labels"],
+                                      [pre_previous_action_sample, pre_previous_action_mask,
+                                       pre_previous_action_label]):
+                    pre_sample[key] = torch.cat([pre_sample[key], value], dim=-1)
+
+            if self.actions_format == "fast":
+                if self.args.apply_loss_on_only_action:
+                    sample['labels'] = torch.full_like(sample['labels'], self.args.ignore_index)
+                    pre_sample['labels'] = torch.full_like(pre_sample['labels'], self.args.ignore_index)
+
+                sample = self.append_action_to_sample(sample, action_ids)
+                pre_sample = self.append_action_to_sample(pre_sample, pre_action_ids)
+
+            for k, _ in sample.items():
+                sample[k] = torch.cat([pre_sample[k], sample[k]], dim=-1)
+            
+            # action expert 需要的continous action
+            sample["action"] = torch.tensor(action_tokens, dtype=torch.float)
+            sample["pre_action"] = torch.tensor(np.array(action[0:self.cur_idx]), dtype=torch.float)
+            sample["cmd"] = self.prompt2vec[prompt]
+
+            sample = self.tokenizer.pad(
+                sample,
+                padding="max_length",
+                return_tensors="pt"
+            )
+
+            for k, v in sample.items():
+                sample[k] = v.squeeze(0)
+
+            if "labels" in sample:
+                sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length, self.args.ignore_index)
 
         return sample

@@ -21,6 +21,7 @@ from transformers import AutoModel,Trainer
 from datasets import Emu3WorldModelDataset
 from datasets import Emu3RealRobotDataset
 from datasets import Emu3DrivingDataset
+from datasets import Emu3DrivingVAVADataset
 from torch.utils.data import WeightedRandomSampler, DataLoader
 
 class WeightedSamplerTrainer(Trainer):
@@ -83,6 +84,7 @@ class DataArguments:
     use_flip: bool = field(default=False)
     cur_frame_idx: int = field(default=3)
     action_dim: int = field(default=3)  # Action dimension for Pi0 model
+    pre_action_frames: int = field(default=3)
 
 @dataclass
 class TrainingArguments(tf.TrainingArguments):
@@ -124,14 +126,14 @@ def get_dataset(data_args, tokenizer):
     elif data_args.real_robot:
         return Emu3RealRobotDataset(data_args, tokenizer=tokenizer)
     elif data_args.driving:
-        return Emu3DrivingDataset(data_args, tokenizer=tokenizer)
+        return Emu3DrivingVAVADataset(data_args, tokenizer=tokenizer)
     return Emu3SFTDataset(data_args, tokenizer=tokenizer)
 
 def get_dataset_split(data_args, tokenizer):
     if data_args.post_training:
         full_dataset = Emu3WorldModelDataset(data_args, tokenizer=tokenizer)
     elif data_args.driving:
-        full_dataset = Emu3DrivingDataset(data_args, tokenizer=tokenizer)
+        full_dataset = Emu3DrivingVAVADataset(data_args, tokenizer=tokenizer)
     else:
         full_dataset = Emu3SFTDataset(data_args, tokenizer=tokenizer)
     split = full_dataset.train_test_split(test_size=0.05, seed=42)

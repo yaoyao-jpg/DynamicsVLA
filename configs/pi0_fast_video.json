@@ -99,6 +99,7 @@
     "tie_word_embeddings": false,
     "use_cache": true,
     "model_type": "Emu3",
-    "qkv_bias": false
+    "qkv_bias": false,
+    "pre_action_frames": 3
   }
 }
