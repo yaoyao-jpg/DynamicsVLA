@@ -73,4 +73,4 @@ torchrun \
 #torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_pi0_vava.py \
 #    --emu_hub logs/${EXP_NAME} \
 #    --output_dir logs/${EXP_NAME}/json_output \
-#    --train_meta_pkl /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_true_norm_test.pkl
+#    --test_data_pkl /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_true_norm_test.pkl
