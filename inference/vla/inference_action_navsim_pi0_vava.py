@@ -22,8 +22,8 @@ if emu3_path not in sys.path:
 
 from transformers import AutoProcessor
 from emu3.mllm import Emu3Tokenizer, Emu3Pi0, Emu3Pi0Config
-from train.train_pi0 import DataArguments # Import from training script
-from train.datasets import Emu3DrivingVAVADataset # Import from training script
+from train_pi0 import DataArguments # Import from training script
+from datasets import Emu3DrivingVAVADataset # Import from training script
 
 
 def parse_args():
@@ -146,8 +146,8 @@ def main():
             predicted_action = model.sample_actions(
                 input_ids=batch["input_ids"],
                 attention_mask=batch["attention_mask"],
-                pre_action=batch["pre_action"],
-                cmd=batch["cmd"],
+                pre_action=batch["pre_action"].to(torch.bfloat16),
+                cmd=batch["cmd"].to(torch.bfloat16),
                 num_inference_steps=args.num_inference_steps,
                 action_frames=data_args.action_frames,
                 action_dim=data_args.action_dim,
