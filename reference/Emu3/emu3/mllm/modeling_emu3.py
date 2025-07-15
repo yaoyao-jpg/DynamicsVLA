@@ -1867,6 +1867,74 @@ class Emu3Pi0SharedLayer:
         return current_vlm_h, current_action_h
 
 
+    def forward_with_cache(
+            self,
+            current_action_h: torch.Tensor,
+            action_attention_mask: torch.Tensor,
+            vlm_seq_len: int,
+            action_seq_len: int,
+            batch_size: int,
+            vlm_k_rope_cached: torch.Tensor,
+            vlm_v_cached: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Process a single layer for the Action Expert using cached VLM K/V.
+        In this optimized path, only the Action Expert's Query is computed and used
+        to attend to the combined VLM (cached) and Action (real-time) K/V pairs.
+        """
+        _num_heads = self.vlm_layer.self_attn.num_heads
+        _head_dim = self.vlm_layer.self_attn.head_dim
+        _num_key_value_heads = self.vlm_layer.self_attn.num_key_value_heads
+        _num_key_value_groups = self.vlm_layer.self_attn.num_key_value_groups
+        _hidden_size_attn_output = _num_heads * _head_dim
+
+        residual_action = current_action_h
+        normed_action_h = self.action_layer.input_layernorm(current_action_h)
+
+        q_action = self.action_layer.self_attn.q_proj(normed_action_h)
+        k_action = self.action_layer.self_attn.k_proj(normed_action_h)
+        v_action = self.action_layer.self_attn.v_proj(normed_action_h)
+
+        q_action = q_action.view(batch_size, action_seq_len, _num_heads, _head_dim).transpose(1, 2)
+        k_action = k_action.view(batch_size, action_seq_len, _num_key_value_heads, _head_dim).transpose(1, 2)
+        v_action = v_action.view(batch_size, action_seq_len, _num_key_value_heads, _head_dim).transpose(1, 2)
+
+        # Use cached VLM K/V and combine with real-time Action K/V
+        combined_k = torch.cat([vlm_k_rope_cached, k_action], dim=2)
+        combined_v = torch.cat([vlm_v_cached, v_action], dim=2)
+
+        combined_k_repeated = repeat_kv(combined_k, _num_key_value_groups)
+        combined_v_repeated = repeat_kv(combined_v, _num_key_value_groups)
+
+        q_action = q_action.contiguous()
+        combined_k_repeated = combined_k_repeated.contiguous()
+        combined_v_repeated = combined_v_repeated.contiguous()
+
+        # Attention with Action Q and combined K/V
+        attn_output_action = torch.nn.functional.scaled_dot_product_attention(
+            q_action,
+            combined_k_repeated,
+            combined_v_repeated,
+            attn_mask=action_attention_mask,
+            dropout_p=0.0,
+            is_causal=False,
+        )
+
+        attn_output_action = attn_output_action.transpose(1, 2).contiguous()
+        attn_output_action = attn_output_action.reshape(batch_size, action_seq_len, _hidden_size_attn_output)
+
+        # Process Action path
+        attn_out_action_proj = self.action_layer.self_attn.o_proj(attn_output_action)
+        current_action_h = residual_action + self.action_layer.dropout(attn_out_action_proj)
+
+        residual_action_mlp = current_action_h
+        normed_action_for_mlp = self.action_layer.post_attention_layernorm(current_action_h)
+        mlp_out_action = self.action_layer.mlp(normed_action_for_mlp)
+        current_action_h = residual_action_mlp + self.action_layer.dropout(mlp_out_action)
+
+        return current_action_h
+
+
 class Emu3Pi0(Emu3PreTrainedModel):
     """
     Emu3Pi0 Model combining Emu3MoE (VLM) and Action Expert using Pi0-style approach.
@@ -2252,6 +2320,118 @@ class Emu3Pi0(Emu3PreTrainedModel):
             # Since dt is negative, this effectively means z_new = z_current - abs(dt) * velo_t_pred
             z = z + dt * velo_t_pred  # dt is a negative scalar, velo_t_pred is [B, AF, AD]
             current_time += dt_tensor  # Update time
+
+        return z
+
+    @torch.no_grad()
+    def sample_actions_with_kv_cache(
+            self,
+            input_ids: torch.LongTensor,
+            pre_action: torch.Tensor,
+            cmd: torch.Tensor,
+            attention_mask: Optional[torch.Tensor] = None,
+            position_ids: Optional[torch.LongTensor] = None,
+            inputs_embeds: Optional[torch.FloatTensor] = None,
+            num_inference_steps: Optional[int] = None,
+            action_frames: Optional[int] = None,
+            action_dim: Optional[int] = None,
+    ) -> torch.Tensor:
+        """
+        Sample actions using iterative denoising with a VLM KV-cache and action-only query.
+        This highly optimized method pre-computes the VLM's Key and Value states and,
+        during denoising, only computes the Action Expert's Query, which then attends
+        to the combined VLM and Action K/V context.
+        """
+        self.eval()
+
+        _num_inference_steps = num_inference_steps if num_inference_steps is not None else self.action_sample_steps
+        _action_frames = action_frames if action_frames is not None else self.action_frames
+        _action_dim = action_dim if action_dim is not None else getattr(self.action_config, 'action_dim', getattr(self.config, 'action_dim', 3))
+
+        batch_size = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[0]
+        device = input_ids.device if input_ids is not None else inputs_embeds.device
+
+        if inputs_embeds is None:
+            vlm_initial_hidden_states = self.vlm.model.embed_tokens(input_ids)
+        else:
+            vlm_initial_hidden_states = inputs_embeds
+        
+        vlm_seq_len = vlm_initial_hidden_states.shape[1]
+
+        vlm_position_ids_original = position_ids
+        if vlm_position_ids_original is None:
+            vlm_position_ids_original = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
+
+        # --- Pre-compute and cache VLM K and V states ---
+        vlm_k_rope_cache, vlm_v_cache = [], []
+        
+        current_vlm_h_for_cache = vlm_initial_hidden_states
+        _num_heads = self.vlm.model.layers[0].self_attn.num_heads
+        _head_dim = self.vlm.model.layers[0].self_attn.head_dim
+        _num_key_value_heads = self.vlm.model.layers[0].self_attn.num_key_value_heads
+        
+        from transformers.modeling_attn_mask_utils import _prepare_4d_causal_attention_mask
+        vlm_attention_mask_4d = _prepare_4d_causal_attention_mask(
+            attention_mask, (batch_size, vlm_seq_len), vlm_initial_hidden_states, 0
+        )
+
+        for vlm_layer in self.vlm.model.layers:
+            normed_vlm_h = vlm_layer.input_layernorm(current_vlm_h_for_cache)
+            
+            q_vlm = vlm_layer.self_attn.q_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_heads, _head_dim).transpose(1, 2)
+            k_vlm = vlm_layer.self_attn.k_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_key_value_heads, _head_dim).transpose(1, 2)
+            v_vlm = vlm_layer.self_attn.v_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_key_value_heads, _head_dim).transpose(1, 2)
+            
+            cos, sin = vlm_layer.self_attn.rotary_emb(v_vlm, seq_len=vlm_seq_len)
+            _, k_vlm_rope = apply_rotary_pos_emb(q_vlm, k_vlm, cos, sin, vlm_position_ids_original, unsqueeze_dim=1)
+            
+            vlm_k_rope_cache.append(k_vlm_rope)
+            vlm_v_cache.append(v_vlm)
+            
+            layer_outputs = vlm_layer(current_vlm_h_for_cache, attention_mask=vlm_attention_mask_4d, position_ids=vlm_position_ids_original)
+            current_vlm_h_for_cache = layer_outputs[0]
+
+
+        z = torch.randn(batch_size, _action_frames, _action_dim, device=device, dtype=vlm_initial_hidden_states.dtype)
+        state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
+        state_token_embedding = self.state_projector(state_input).unsqueeze(1)
+        
+        dt = -1.0 / _num_inference_steps
+        current_time = torch.tensor(1.0, dtype=z.dtype, device=device)
+
+        while current_time.item() >= -dt / 2: # Ensure comparison is done with item() for scalar tensor
+            t_tensor = current_time.expand(batch_size).to(z.dtype)
+            tau_emb = self.tau_emb(t_tensor).to(z.dtype)
+            tau_emb_expanded = tau_emb.unsqueeze(1).expand(-1, _action_frames, -1)
+
+            action_hidden_states_no_state = self.action_projector(z, tau_emb_expanded)
+            current_action_h = torch.cat([state_token_embedding.clone(), action_hidden_states_no_state], dim=1)
+            action_seq_len_with_state = current_action_h.shape[1]
+
+            combined_attention_mask_4d = self.create_causal_style_attention_mask(
+                vlm_seq_len, action_seq_len_with_state, attention_mask,
+                input_ids, batch_size, device, vlm_initial_hidden_states.dtype
+            )
+            action_attention_mask = combined_attention_mask_4d[:, :, vlm_seq_len:, :]
+
+            for layer_idx in range(len(self.shared_layers)):
+                shared_layer = self.shared_layers[layer_idx]
+                
+                current_action_h = shared_layer.forward_with_cache(
+                    current_action_h,
+                    action_attention_mask=action_attention_mask,
+                    vlm_seq_len=vlm_seq_len,
+                    action_seq_len=action_seq_len_with_state,
+                    batch_size=batch_size,
+                    vlm_k_rope_cached=vlm_k_rope_cache[layer_idx],
+                    vlm_v_cached=vlm_v_cache[layer_idx],
+                )
+
+            final_action_hidden_for_decode = self.action_expert.norm(current_action_h)
+            velo_t_pred = self.action_decoder(final_action_hidden_for_decode[:, 1:, :], tau_emb_expanded)
+
+            z = z + dt * velo_t_pred
+            current_time += dt
 
         return z
 

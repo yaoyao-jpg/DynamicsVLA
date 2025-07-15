@@ -8,7 +8,7 @@ NGPUS=8
 
 DATAPATH='/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl'
 ACTION_TOKENIZER_PATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/pretrained_models/fast"
-EXP_NAME=train_navsim_pi0_vava
+EXP_NAME=train_navsim_pi0_vava_test_latency
 
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONPATH"
@@ -38,7 +38,7 @@ torchrun \
     --tf32 True \
     --data_path ${DATAPATH} \
     --freeze_vlm False \
-    --max_steps 50000 \
+    --max_steps 100 \
     --dataloader_num_workers 12 \
     --lr_scheduler_type cosine_with_min_lr \
     --warmup_steps 50 \
@@ -70,7 +70,7 @@ torchrun \
     --report_to tensorboard \
 
 # inference
-torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_pi0_vava.py \
-    --emu_hub logs/${EXP_NAME} \
-    --output_dir logs/${EXP_NAME}/json_output \
-    --test_data_pkl /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl
+#torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_pi0_vava.py \
+#    --emu_hub logs/${EXP_NAME} \
+#    --output_dir logs/${EXP_NAME}/json_output \
+#    --test_data_pkl /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl
