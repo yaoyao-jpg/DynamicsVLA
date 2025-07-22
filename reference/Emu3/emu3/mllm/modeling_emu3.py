@@ -1942,10 +1942,7 @@ class Emu3Pi0(Emu3PreTrainedModel):
     This model follows the Pi0 paradigm where VLM and action expert are processed
     layer by layer with concatenated Q/K/V states for shared attention.
     """
-    _tied_weights_keys = [
-        "vlm.model.embed_tokens.weight",
-        "action_expert.embed_tokens.weight",
-    ]
+    _tied_weights_keys = ["vlm.lm_head.weight"]
 
     def __init__(self, config, pretrain_vlm_path):
         super().__init__(config)
@@ -2720,10 +2717,7 @@ class Emu3QFormer(Emu3PreTrainedModel):
     This model uses learnable queries as input to the action expert and interacts
     with the VLM using the same shared attention mechanism as Emu3Pi0.
     """
-    _tied_weights_keys = [
-        "vlm.model.embed_tokens.weight",
-        "action_expert.embed_tokens.weight",
-    ]
+    _tied_weights_keys = ["vlm.lm_head.weight"]
 
     def __init__(self, config, pretrain_vlm_path):
         super().__init__(config)
@@ -3357,4 +3351,137 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
     def _reorder_cache(past_key_values, beam_idx):
         """Reorder cache for beam search."""
         return Emu3MoE._reorder_cache(past_key_values, beam_idx)
+
+    @torch.no_grad()
+    def sample_actions_with_kv_cache(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        pre_action: Optional[torch.Tensor] = None,
+        cmd: Optional[torch.Tensor] = None,
+        max_new_tokens: int = 50,
+    ) -> torch.LongTensor:
+        r"""
+        Autoregressively sample an action sequence with VLM KV-cache optimization.
+        
+        This method pre-computes and caches the VLM's Key and Value states, then during
+        autoregressive generation, only processes the Action Expert's Query states which
+        attend to the cached VLM K/V and growing Action K/V context.
+
+        Args:
+            input_ids: Input token ids for the VLM.
+            attention_mask: Attention mask for input_ids.
+            position_ids: Position ids for input_ids.
+            pre_action: Past action sequence, used for state.
+            cmd: Command one-hot vector, used for state.
+            max_new_tokens: Maximum number of new tokens to generate.
+
+        Returns:
+            torch.Tensor: Generated action sequence of shape [batch_size, generated_length]
+        """
+        self.eval()
+        
+        device = input_ids.device
+        batch_size = input_ids.shape[0]
+        
+        # Initial VLM embeddings from context
+        vlm_input_ids = input_ids
+        vlm_initial_hidden_states = self.vlm.model.embed_tokens(vlm_input_ids)
+        vlm_seq_len = vlm_initial_hidden_states.shape[1]
+        
+        vlm_position_ids = position_ids
+        if vlm_position_ids is None:
+            vlm_position_ids = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
+
+        # --- Pre-compute and cache VLM K and V states ---
+        vlm_k_rope_cache, vlm_v_cache = [], []
+        
+        current_vlm_h_for_cache = vlm_initial_hidden_states
+        _num_heads = self.vlm.model.layers[0].self_attn.num_heads
+        _head_dim = self.vlm.model.layers[0].self_attn.head_dim
+        _num_key_value_heads = self.vlm.model.layers[0].self_attn.num_key_value_heads
+        
+        # Create VLM attention mask (bidirectional for VLM context)
+        from transformers.modeling_attn_mask_utils import _prepare_4d_causal_attention_mask
+        vlm_attention_mask_4d = _prepare_4d_causal_attention_mask(
+            attention_mask, (batch_size, vlm_seq_len), vlm_initial_hidden_states, 0
+        )
+
+        # Cache VLM K/V for all layers
+        for vlm_layer in self.vlm.model.layers:
+            normed_vlm_h = vlm_layer.input_layernorm(current_vlm_h_for_cache)
+            
+            q_vlm = vlm_layer.self_attn.q_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_heads, _head_dim).transpose(1, 2)
+            k_vlm = vlm_layer.self_attn.k_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_key_value_heads, _head_dim).transpose(1, 2)
+            v_vlm = vlm_layer.self_attn.v_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_key_value_heads, _head_dim).transpose(1, 2)
+            
+            cos, sin = vlm_layer.self_attn.rotary_emb(v_vlm, seq_len=vlm_seq_len)
+            _, k_vlm_rope = apply_rotary_pos_emb(q_vlm, k_vlm, cos, sin, vlm_position_ids, unsqueeze_dim=1)
+            
+            vlm_k_rope_cache.append(k_vlm_rope)
+            vlm_v_cache.append(v_vlm)
+            
+            # Forward through the layer to get next layer's input
+            layer_outputs = vlm_layer(current_vlm_h_for_cache, attention_mask=vlm_attention_mask_4d, position_ids=vlm_position_ids)
+            current_vlm_h_for_cache = layer_outputs[0]
+
+        # --- Initialize action generation ---
+        # Create state token embedding
+        state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
+        state_token_embedding = self.state_projector(state_input).unsqueeze(1)
+
+        # Start action generation with <boa> token
+        action_ids = torch.full((batch_size, 1), self.boa_token_id, dtype=torch.long, device=device)
+
+        # --- Autoregressive generation with KV cache ---
+        for step in range(max_new_tokens):
+            current_action_seq_len = action_ids.shape[1]
+            
+            # Get embeddings for current action sequence
+            action_token_embeds = self.action_expert.embed_tokens(action_ids)
+            if hasattr(self, 'action_embed_projector'):
+                action_token_embeds = self.action_embed_projector(action_token_embeds)
+            
+            # Combine state token with action tokens
+            current_action_h = torch.cat([state_token_embedding, action_token_embeds], dim=1)
+            action_seq_len_with_state = current_action_h.shape[1]
+            
+            # Create attention mask for current step (action is causal)
+            combined_attention_mask_4d = Emu3Pi0.create_causal_style_attention_mask(
+                vlm_seq_len, action_seq_len_with_state, attention_mask,
+                vlm_input_ids, batch_size, device, current_action_h.dtype,
+                action_is_causal=True
+            )
+            action_attention_mask = combined_attention_mask_4d[:, :, vlm_seq_len:, :]
+
+            # Process through shared layers with KV cache
+            for layer_idx in range(len(self.shared_layers)):
+                shared_layer = self.shared_layers[layer_idx]
+                
+                # Use the existing forward_with_cache method from Emu3Pi0SharedLayer
+                current_action_h = shared_layer.forward_with_cache(
+                    current_action_h,
+                    action_attention_mask=action_attention_mask,
+                    vlm_seq_len=vlm_seq_len,
+                    action_seq_len=action_seq_len_with_state,
+                    batch_size=batch_size,
+                    vlm_k_rope_cached=vlm_k_rope_cache[layer_idx],
+                    vlm_v_cached=vlm_v_cache[layer_idx],
+                )
+
+            # Get logits for the next action token
+            final_action_h = self.action_expert.norm(current_action_h)
+            action_logits = self.action_lm_head(final_action_h)
+            next_token_logits = action_logits[:, -1, :]  # Last position
+            next_token_id = torch.argmax(next_token_logits, dim=-1).unsqueeze(-1)
+            
+            # Append generated token
+            action_ids = torch.cat([action_ids, next_token_id], dim=1)
+            
+            # Stop if <eoa> is generated
+            # if torch.any(next_token_id == self.eoa_token_id):
+            #     break
+        
+        return action_ids
 
