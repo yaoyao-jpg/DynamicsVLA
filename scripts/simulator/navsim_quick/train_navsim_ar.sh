@@ -51,7 +51,7 @@ torchrun \
     --gradient_checkpointing True \
     --gradient_accumulation_steps 1 \
     --save_strategy steps \
-    --save_steps 5000 \
+    --save_steps 1000 \
     --eval_strategy no \
     --apply_loss_on_only_vision True \
     --apply_loss_on_only_action False \

@@ -1942,7 +1942,10 @@ class Emu3Pi0(Emu3PreTrainedModel):
     This model follows the Pi0 paradigm where VLM and action expert are processed
     layer by layer with concatenated Q/K/V states for shared attention.
     """
-    _tied_weights_keys = ["vlm.lm_head.weight"]
+    _tied_weights_keys = [
+        "vlm.model.embed_tokens.weight",
+        "action_expert.embed_tokens.weight",
+    ]
 
     def __init__(self, config, pretrain_vlm_path):
         super().__init__(config)
@@ -2717,7 +2720,10 @@ class Emu3QFormer(Emu3PreTrainedModel):
     This model uses learnable queries as input to the action expert and interacts
     with the VLM using the same shared attention mechanism as Emu3Pi0.
     """
-    _tied_weights_keys = ["vlm.lm_head.weight"]
+    _tied_weights_keys = [
+        "vlm.model.embed_tokens.weight",
+        "action_expert.embed_tokens.weight",
+    ]
 
     def __init__(self, config, pretrain_vlm_path):
         super().__init__(config)
@@ -3007,7 +3013,10 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
     similar to Emu3Pi0 and Emu3QFormer. The key difference is that the Action Expert
     is trained autoregressively on action tokens.
     """
-    _tied_weights_keys = ["vlm.lm_head.weight", "action_lm_head.weight"]
+    _tied_weights_keys = [
+        "vlm.model.embed_tokens.weight",
+        "action_expert.embed_tokens.weight",
+    ]
 
     def __init__(self, config, pretrain_vlm_path):
         super().__init__(config)

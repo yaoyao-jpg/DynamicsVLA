@@ -182,8 +182,7 @@ def main():
                 cmd=batch["cmd"].to(torch.bfloat16),
                 max_new_tokens=max_new_tokens,
             )
-            
-            # Apply token mapping transformation (critical step!)
+
             # Convert model's token ids back to action tokenizer's token space
             last_token_id_tensor = torch.tensor(last_token_id, dtype=predicted_action_tokens.dtype, device=device)
             processed_outputs = last_token_id_tensor - predicted_action_tokens
