@@ -38,7 +38,8 @@ else:
         "Emu3ForCausalLM",
         "Emu3MoE",
         "Emu3Pi0",
-        "Emu3QFormer"
+        "Emu3QFormer",
+        "Emu3AutoRegressive"
     ]
 
 if TYPE_CHECKING:
@@ -58,7 +59,8 @@ if TYPE_CHECKING:
             Emu3ForCausalLM,
             Emu3MoE,
             Emu3Pi0,
-            Emu3QFormer
+            Emu3QFormer,
+            Emu3AutoRegressive
         )
 
 else:

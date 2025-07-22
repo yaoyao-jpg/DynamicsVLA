@@ -2157,8 +2157,8 @@ class Emu3Pi0(Emu3PreTrainedModel):
                     shift_logits = logits[..., :-1, :].contiguous()
                     shift_labels = labels[..., 1:].contiguous()
                     weights = torch.ones(self.config.vocab_size)
-                    vision_token_range = range(self.vlm.bov_token_id, self.vlm.eov_token_id + 1)
-                    weights[vision_token_range] = 0.5
+                    vision_token_range = range(self.bov_token_id, self.eov_token_id + 1)
+                    weights[vision_token_range] = self.vision_loss_weight
                     loss_fct = CrossEntropyLoss(weight=weights.to(logits.device))
 
                     shift_logits = shift_logits.view(-1, self.config.vocab_size)
@@ -2179,8 +2179,7 @@ class Emu3Pi0(Emu3PreTrainedModel):
                     eoa_positions = torch.argmax((vlm_ids == eoa_token_id).float(), dim=1)  # [batch_size]
 
                     # 1) 在原始长度 vlm_seq_len 上构造全序列 mask
-                    orig_indices = torch.arange(vlm_seq_len, device=labels.device).unsqueeze(0).expand(batch_size,
-                                                                                                       -1)  # [B, vlm_seq_len]
+                    orig_indices = torch.arange(vlm_seq_len, device=labels.device).unsqueeze(0).expand(batch_size,-1)  # [B, vlm_seq_len]
                     full_mask = (orig_indices > boa_positions.unsqueeze(1)) & (
                                 orig_indices <= eoa_positions.unsqueeze(1))  # [B, vlm_seq_len]
                     # 2) 丢掉第 0 位，对齐到 shift_labels (长度 vlm_seq_len-1)
@@ -2556,20 +2555,21 @@ class Emu3Pi0(Emu3PreTrainedModel):
     @staticmethod
     def create_causal_style_attention_mask(vlm_seq_len, action_seq_len, vlm_attention_mask_original,
                                            input_ids, batch_size, device, dtype, boa_token_id=151844,
-                                           eoa_token_id=151845,
+                                           eoa_token_id=151845, action_is_causal=False,
                                            visualize=False, save_path="attention_mask_causal_vis.png"):
         """
         Create Causal-style attention mask for combined sequence: [VLM Causal] [Action Expert]
         
         Attention Rules (Causal变体):
         - VLM全部 (Text/Image + Pre Action + Future Action): 全部causal attention（只能看到当前和之前的token），不能看到Action Expert
-        - Action Expert: 双向attention，能看到Text/Image + Pre Action，不能看到Future Action (Future Action is defined as the content from the second BOA token onwards)
+        - Action Expert: 双向或Causal attention，能看到Text/Image + Pre Action，不能看到Future Action (Future Action is defined as the content from the second BOA token onwards)
         
         序列组织：
         - VLM全部: [0, vlm_seq_len) - 全部causal
-        - Action Expert: [vlm_seq_len, vlm_seq_len + action_seq_len) - 双向，但只能看到VLM中第二个BOA之前的内容
+        - Action Expert: [vlm_seq_len, vlm_seq_len + action_seq_len) - 双向或causal，但只能看到VLM中第二个BOA之前的内容
         
         Args:
+            action_is_causal: If True, the action expert part of the mask will be causal.
             visualize: 是否生成可视化图片
             save_path: 可视化图片保存路径
         """
@@ -2612,11 +2612,24 @@ class Emu3Pi0(Emu3PreTrainedModel):
             combined_mask[:, 0, :vlm_seq_len, :vlm_seq_len]
         )
 
-        # 2. Action Expert 内部: 双向注意力
+        # 2. Action Expert 内部: 双向或causal注意力
         action_expert_start = vlm_seq_len
         action_expert_end = vlm_seq_len + action_seq_len
         if action_seq_len > 0:
-            combined_mask[:, :, action_expert_start:action_expert_end, action_expert_start:action_expert_end] = 0.0
+            if action_is_causal:
+                action_seq_idx = torch.arange(action_seq_len, device=device).unsqueeze(0).unsqueeze(0)  # [1, 1, A_S]
+                action_causal_mask = action_seq_idx.transpose(1, 2) >= action_seq_idx  # [1, A_S, A_S]
+                action_mask_quadrant = torch.full(
+                    (batch_size, 1, action_seq_len, action_seq_len), torch.finfo(dtype).min / 2, device=device, dtype=dtype
+                )
+                action_mask_quadrant = torch.where(
+                    action_causal_mask,
+                    torch.tensor(0.0, device=device, dtype=dtype),
+                    action_mask_quadrant
+                )
+                combined_mask[:, :, action_expert_start:action_expert_end, action_expert_start:action_expert_end] = action_mask_quadrant
+            else:
+                combined_mask[:, :, action_expert_start:action_expert_end, action_expert_start:action_expert_end] = 0.0
 
         # 3. Action Expert -> VLM (只能看到第二个BOA之前的部分)
         if action_seq_len > 0:
@@ -2984,4 +2997,355 @@ class Emu3QFormer(Emu3PreTrainedModel):
         """Freeze VLM parameters, training only the Action Expert parts."""
         for param in self.vlm.parameters():
             param.requires_grad = False
+
+
+class Emu3AutoRegressive(Emu3PreTrainedModel):
+    """
+    Emu3AutoRegressive Model combining Emu3 (VLM) and an Autoregressive Action Expert.
+
+    This model uses a shared attention mechanism between the VLM and the Action Expert,
+    similar to Emu3Pi0 and Emu3QFormer. The key difference is that the Action Expert
+    is trained autoregressively on action tokens.
+    """
+    _tied_weights_keys = ["vlm.lm_head.weight", "action_lm_head.weight"]
+
+    def __init__(self, config, pretrain_vlm_path):
+        super().__init__(config)
+
+        # Store configs for different components
+        self.vlm_config = getattr(config, 'vlm_config', config)
+        self.action_config = getattr(config, 'action_config', config)
+
+        # VLM and Action Expert
+        self.vlm, loading_info = Emu3MoE.from_pretrained(
+            pretrain_vlm_path,
+            attn_implementation="sdpa",
+            torch_dtype=self.config.torch_dtype,
+            output_loading_info=True
+        )
+        print("Loading VLM for Emu3AutoRegressive...")
+        print("Missing keys:", loading_info["missing_keys"])
+        print("Unexpected keys:", loading_info["unexpected_keys"])
+        print("Mismatched sizes:", loading_info.get("mismatched_keys", "N/A"))
+
+        self.action_expert = Emu3Model(self.action_config)
+        # Share token embeddings
+        self.action_expert.embed_tokens = self.vlm.model.embed_tokens
+
+        # Autoregressive action head
+        action_hidden_size = self.action_config.hidden_size
+        self.action_lm_head = nn.Linear(action_hidden_size, self.vlm_config.vocab_size, bias=False)
+        
+        # State projector for pre_action and cmd, similar to Emu3QFormer
+        pre_action_dim = getattr(config, 'action_dim', 3)
+        self.pre_action_frames = getattr(config, 'pre_action_frames', 3)
+        state_input_dim = self.pre_action_frames * pre_action_dim + 4  # 4 for cmd one-hot
+        self.state_projector = nn.Sequential(
+            nn.Linear(state_input_dim, self.action_config.hidden_size),
+            nn.SiLU(),
+            nn.Linear(self.action_config.hidden_size, self.action_config.hidden_size),
+        )
+
+        # Dimension projector for action token embeddings
+        # Convert from vlm_config.hidden_size to action_config.hidden_size
+        self.action_embed_projector = nn.Sequential(
+            nn.Linear(self.vlm_config.hidden_size, self.action_config.hidden_size),
+            nn.SiLU(),
+            nn.Linear(self.action_config.hidden_size, self.action_config.hidden_size),
+        )
+
+        # Create shared layer modules for gradient checkpointing
+        self.shared_layers = [
+            Emu3Pi0SharedLayer(vlm_layer, action_layer)
+            for vlm_layer, action_layer in zip(self.vlm.model.layers, self.action_expert.layers)
+        ]
+
+        # Training configurations
+        self.action_loss_weight = getattr(config, 'action_loss_weight', 1.0)
+        self.boa_token_id = getattr(config, 'boa_token_id', 151844)
+        self.eoa_token_id = getattr(config, 'eoa_token_id', 151845)
+
+        # Gradient checkpointing configuration
+        self.gradient_checkpointing = False
+
+        self.post_init()
+
+    @add_start_docstrings_to_model_forward(EMU3_INPUTS_DOCSTRING)
+    @replace_return_docstrings(output_type=CausalLMOutputWithPast, config_class=_CONFIG_FOR_DOC)
+    def forward(
+            self,
+            input_ids: torch.LongTensor = None,
+            attention_mask: Optional[torch.Tensor] = None,
+            position_ids: Optional[torch.LongTensor] = None,
+            inputs_embeds: Optional[torch.FloatTensor] = None,
+            labels: Optional[torch.LongTensor] = None,
+            use_cache: Optional[bool] = None,
+            output_attentions: Optional[bool] = None,
+            output_hidden_states: Optional[bool] = None,
+            return_dict: Optional[bool] = None,
+            action: Optional[torch.Tensor] = None,
+            pre_action: Optional[torch.Tensor] = None,
+            cmd: Optional[torch.Tensor] = None,
+    ) -> Union[Tuple, CausalLMOutputWithPast]:
+        r"""
+        Forward pass for the Emu3AutoRegressive model.
+        This pass separates VLM and action tokens, processes them through shared
+        attention, and then computes the action expert's output.
+
+        Args:
+            input_ids: Input token ids for the VLM.
+            attention_mask: Attention mask for input_ids.
+            position_ids: Position ids for input_ids.
+            inputs_embeds: Optional pre-computed VLM embeddings.
+            labels: Ground truth action sequence for training.
+            use_cache: Whether to use cached key/value states from previous steps.
+            output_attentions: Whether to return attention scores.
+            output_hidden_states: Whether to return hidden states.
+            return_dict: Whether to return a dictionary instead of a tuple.
+            action: Ground truth action sequence for training.
+            pre_action: Past action sequence, used for state.
+            cmd: Command one-hot vector, used for state.
+
+        Returns:
+            CausalLMOutputWithPast or tuple: The model's output.
+        """
+        use_cache = False
+        return_dict = return_dict if return_dict is not None else self.vlm_config.use_return_dict
+
+        if input_ids is None:
+            raise ValueError("input_ids must be provided for training.")
+
+        batch_size, seq_len = input_ids.shape
+        device = input_ids.device
+
+        # --- Extract action tokens for action expert ---
+        is_boa = (input_ids == self.boa_token_id)
+        boa_counts = torch.cumsum(is_boa.int(), dim=1)
+        second_boa_mask = (boa_counts == 2) & is_boa
+        action_start_indices = torch.argmax(second_boa_mask.int(), dim=1)
+
+        is_eoa = (input_ids == self.eoa_token_id)
+        eoa_counts = torch.cumsum(is_eoa.int(), dim=1)
+        second_eoa_mask = (eoa_counts == 2) & is_eoa
+        action_end_indices = torch.argmax(second_eoa_mask.int(), dim=1) + 1
+
+        action_start = action_start_indices[0].item()
+        action_end = action_end_indices[0].item()
+        action_input_ids = input_ids[:, action_start:action_end]
+
+        # --- Initial Embeddings ---
+        # VLM processes the full sequence, attention mask controls visibility
+        current_vlm_h = self.vlm.model.embed_tokens(input_ids)
+        
+        # Action expert only needs action tokens + state
+        state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
+        state_token_embedding = self.state_projector(state_input).unsqueeze(1)
+        
+        action_token_embeds = self.action_expert.embed_tokens(action_input_ids)
+        # Convert action token embeddings from vlm_config.hidden_size to action_config.hidden_size
+        action_token_embeds = self.action_embed_projector(action_token_embeds)
+        current_action_h = torch.cat([state_token_embedding, action_token_embeds], dim=1)
+
+        vlm_seq_len = current_vlm_h.shape[1]
+        action_seq_len = current_action_h.shape[1]
+        
+        # Use original position_ids for VLM since we keep the full sequence
+        vlm_position_ids = position_ids
+        if vlm_position_ids is None:
+            vlm_position_ids = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0)
+
+        # --- Shared Attention Processing ---
+        combined_attention_mask_4d = Emu3Pi0.create_causal_style_attention_mask(
+            vlm_seq_len, action_seq_len, attention_mask,
+            input_ids, # Pass full input_ids since VLM now processes the full sequence
+            batch_size, device, current_vlm_h.dtype,
+            action_is_causal=True
+        )
+
+        # Gradient checkpointing compatibility check
+        if use_cache and self.gradient_checkpointing and self.training:
+            logger.warning_once("`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`...")
+            use_cache = False
+
+        # Layer-wise processing with gradient checkpointing support
+        num_layers = len(self.shared_layers)
+        for layer_idx in range(num_layers):
+            shared_layer = self.shared_layers[layer_idx]
+
+            if self.gradient_checkpointing and self.training:
+                # Use gradient checkpointing with proper nn.Module
+                current_vlm_h, current_action_h = self._gradient_checkpointing_func(
+                    shared_layer.__call__,
+                    current_vlm_h,
+                    current_action_h,
+                    vlm_position_ids,
+                    combined_attention_mask_4d,
+                    vlm_seq_len,
+                    action_seq_len,
+                    batch_size,
+                )
+            else:
+                # Normal forward pass without checkpointing
+                current_vlm_h, current_action_h = shared_layer(
+                    current_vlm_h, current_action_h,
+                    vlm_position_ids, combined_attention_mask_4d,
+                    vlm_seq_len, action_seq_len,
+                    batch_size,
+                )
+        
+        # --- Final Layer Norm and Logits ---
+        final_action_h = self.action_expert.norm(current_action_h)
+        action_logits = self.action_lm_head(final_action_h)
+        action_logits = action_logits.float()
+
+        # --- Loss Calculation ---
+        total_loss = None
+        if labels is not None:
+            # The input to the action expert was [state, <boa>, tok1, ...].
+            # The output logits are for predicting [<boa>, tok1, ...].
+            shift_logits = action_logits[:, :-1, :].contiguous()
+            
+            # The labels are the ground truth action sequence.
+            action_labels = input_ids[:, action_start:action_end]
+            shift_labels = action_labels.contiguous()
+            
+            loss_fct = CrossEntropyLoss()
+            total_loss = loss_fct(shift_logits.view(-1, self.vlm_config.vocab_size), shift_labels.view(-1))
+            total_loss = total_loss * self.action_loss_weight
+
+        if not return_dict:
+            output = (action_logits, None, None, None)
+            return (total_loss,) + output if total_loss is not None else output
+
+        return CausalLMOutputWithPast(
+            loss=total_loss,
+            logits=action_logits,
+            past_key_values=None,
+            hidden_states=None,
+            attentions=None,
+        )
+
+    @torch.no_grad()
+    def sample_actions(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        pre_action: Optional[torch.Tensor] = None,
+        cmd: Optional[torch.Tensor] = None,
+        max_new_tokens: int = 50,
+    ) -> torch.LongTensor:
+        r"""
+        Autoregressively sample an action sequence given a VLM context.
+
+        Args:
+            input_ids: Input token ids for the VLM.
+            attention_mask: Attention mask for input_ids.
+            position_ids: Position ids for input_ids.
+            pre_action: Past action sequence, used for state.
+            cmd: Command one-hot vector, used for state.
+            max_new_tokens: Maximum number of new tokens to generate.
+
+        Returns:
+            torch.Tensor: Generated action sequence of shape [batch_size, max_new_tokens]
+        """
+        self.eval()
+        
+        device = input_ids.device
+        batch_size = input_ids.shape[0]
+        
+        # Initial VLM embeddings from context
+        vlm_input_ids = input_ids
+        current_vlm_h = self.vlm.model.embed_tokens(vlm_input_ids)
+        vlm_seq_len = current_vlm_h.shape[1]
+        
+        vlm_position_ids = position_ids
+        if vlm_position_ids is None:
+            vlm_position_ids = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0)
+            
+        # Create state token embedding
+        state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
+        state_token_embedding = self.state_projector(state_input).unsqueeze(1)
+
+        # Start action generation with <boa> token
+        action_ids = torch.full((batch_size, 1), self.boa_token_id, dtype=torch.long, device=device)
+
+        for _ in range(max_new_tokens):
+            action_seq_len_no_state = action_ids.shape[1]
+            action_token_embeds = self.action_expert.embed_tokens(action_ids)
+            current_action_h = torch.cat([state_token_embedding, action_token_embeds], dim=1)
+            action_seq_len = current_action_h.shape[1]
+
+            # Create attention mask for the current step
+            vlm_attention_mask = attention_mask
+            combined_mask = Emu3Pi0.create_causal_style_attention_mask(
+                vlm_seq_len, action_seq_len, vlm_attention_mask,
+                vlm_input_ids, batch_size, device, current_vlm_h.dtype,
+                action_is_causal=True
+            )
+            
+            # Pass through shared layers
+            step_vlm_h, step_action_h = current_vlm_h, current_action_h
+            for shared_layer in self.shared_layers:
+                step_vlm_h, step_action_h = shared_layer(
+                    step_vlm_h, step_action_h,
+                    vlm_position_ids, combined_mask,
+                    vlm_seq_len, action_seq_len, batch_size,
+                )
+
+            # Get logits for the next action token
+            final_action_h = self.action_expert.norm(step_action_h)
+            action_logits = self.action_lm_head(final_action_h)
+            next_token_logits = action_logits[:, -1, :]
+            next_token_id = torch.argmax(next_token_logits, dim=-1).unsqueeze(-1)
+            
+            # Append generated token
+            action_ids = torch.cat([action_ids, next_token_id], dim=1)
+            
+            # Stop if <eoa> is generated
+            if torch.any(next_token_id == self.eoa_token_id):
+                break
+        
+        return action_ids
+
+    def get_input_embeddings(self):
+        return self.vlm.model.embed_tokens
+
+    def set_input_embeddings(self, value):
+        self.vlm.model.embed_tokens = value
+
+    def get_output_embeddings(self):
+        return self.vlm.lm_head
+
+    def set_output_embeddings(self, new_embeddings):
+        self.vlm.lm_head = new_embeddings
+
+    def set_decoder(self, decoder):
+        self.vlm.model = decoder
+
+    def get_decoder(self):
+        return self.vlm.model
+
+    def freeze_vlm(self):
+        """Freeze VLM parameters, training only the Action Expert parts."""
+        for param in self.vlm.parameters():
+            param.requires_grad = False
+        # Keep action expert and its head trainable
+        for param in self.action_expert.parameters():
+            param.requires_grad = True
+        for param in self.action_lm_head.parameters():
+            param.requires_grad = True
+
+    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, attention_mask=None, inputs_embeds=None, **kwargs):
+        """Prepare inputs for generation by delegating to VLM."""
+        # Note: Generation for this model is non-trivial as it requires generating from two heads.
+        # This is a placeholder implementation.
+        return self.vlm.prepare_inputs_for_generation(
+            input_ids, past_key_values, attention_mask, inputs_embeds, **kwargs
+        )
+
+    @staticmethod
+    def _reorder_cache(past_key_values, beam_idx):
+        """Reorder cache for beam search."""
+        return Emu3MoE._reorder_cache(past_key_values, beam_idx)
 
