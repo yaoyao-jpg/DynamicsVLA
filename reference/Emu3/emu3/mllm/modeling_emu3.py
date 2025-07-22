@@ -3038,7 +3038,7 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
         # Autoregressive action head
         action_hidden_size = self.action_config.hidden_size
         self.action_lm_head = nn.Linear(action_hidden_size, self.vlm_config.vocab_size, bias=False)
-        
+
         # State projector for pre_action and cmd, similar to Emu3QFormer
         pre_action_dim = getattr(config, 'action_dim', 3)
         self.pre_action_frames = getattr(config, 'pre_action_frames', 3)
@@ -3122,28 +3122,34 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
         device = input_ids.device
 
         # --- Extract action tokens for action expert ---
+        # Find BOA positions for each batch
         is_boa = (input_ids == self.boa_token_id)
         boa_counts = torch.cumsum(is_boa.int(), dim=1)
         second_boa_mask = (boa_counts == 2) & is_boa
         action_start_indices = torch.argmax(second_boa_mask.int(), dim=1)
 
-        is_eoa = (input_ids == self.eoa_token_id)
-        eoa_counts = torch.cumsum(is_eoa.int(), dim=1)
-        second_eoa_mask = (eoa_counts == 2) & is_eoa
-        action_end_indices = torch.argmax(second_eoa_mask.int(), dim=1) + 1
+        # Fixed action sequence length (from BOA)
+        action_seq_length = 10  # Can be made configurable
 
-        action_start = action_start_indices[0].item()
-        action_end = action_end_indices[0].item()
-        action_input_ids = input_ids[:, action_start:action_end]
+        # Extract action tokens for each batch starting from their respective BOA positions (vectorized)
+        # Create offset indices [0, 1, 2, ..., action_seq_length-1]
+        offsets = torch.arange(action_seq_length, device=device).unsqueeze(0)  # [1, action_seq_length]
+        # Expand start indices to [batch_size, 1]
+        start_indices_expanded = action_start_indices.unsqueeze(1)  # [batch_size, 1]
+        # Calculate actual indices [batch_size, action_seq_length]
+        indices = start_indices_expanded + offsets  # [batch_size, action_seq_length]
+
+        # Use gather to extract tokens for all batches at once
+        action_input_ids = torch.gather(input_ids, 1, indices)
 
         # --- Initial Embeddings ---
         # VLM processes the full sequence, attention mask controls visibility
         current_vlm_h = self.vlm.model.embed_tokens(input_ids)
-        
+
         # Action expert only needs action tokens + state
         state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
         state_token_embedding = self.state_projector(state_input).unsqueeze(1)
-        
+
         action_token_embeds = self.action_expert.embed_tokens(action_input_ids)
         # Convert action token embeddings from vlm_config.hidden_size to action_config.hidden_size
         action_token_embeds = self.action_embed_projector(action_token_embeds)
@@ -3151,7 +3157,7 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
 
         vlm_seq_len = current_vlm_h.shape[1]
         action_seq_len = current_action_h.shape[1]
-        
+
         # Use original position_ids for VLM since we keep the full sequence
         vlm_position_ids = position_ids
         if vlm_position_ids is None:
@@ -3160,14 +3166,15 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
         # --- Shared Attention Processing ---
         combined_attention_mask_4d = Emu3Pi0.create_causal_style_attention_mask(
             vlm_seq_len, action_seq_len, attention_mask,
-            input_ids, # Pass full input_ids since VLM now processes the full sequence
+            input_ids,  # Pass full input_ids since VLM now processes the full sequence
             batch_size, device, current_vlm_h.dtype,
             action_is_causal=True
         )
 
         # Gradient checkpointing compatibility check
         if use_cache and self.gradient_checkpointing and self.training:
-            logger.warning_once("`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`...")
+            logger.warning_once(
+                "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`...")
             use_cache = False
 
         # Layer-wise processing with gradient checkpointing support
@@ -3195,7 +3202,7 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
                     vlm_seq_len, action_seq_len,
                     batch_size,
                 )
-        
+
         # --- Final Layer Norm and Logits ---
         final_action_h = self.action_expert.norm(current_action_h)
         action_logits = self.action_lm_head(final_action_h)
@@ -3207,11 +3214,12 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
             # The input to the action expert was [state, <boa>, tok1, ...].
             # The output logits are for predicting [<boa>, tok1, ...].
             shift_logits = action_logits[:, :-1, :].contiguous()
-            
-            # The labels are the ground truth action sequence.
-            action_labels = input_ids[:, action_start:action_end]
+
+            # Extract action labels using the same vectorized logic as action_input_ids
+            action_labels = torch.gather(input_ids, 1, indices)
+
             shift_labels = action_labels.contiguous()
-            
+
             loss_fct = CrossEntropyLoss()
             total_loss = loss_fct(shift_logits.view(-1, self.vlm_config.vocab_size), shift_labels.view(-1))
             total_loss = total_loss * self.action_loss_weight
@@ -3230,13 +3238,13 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
 
     @torch.no_grad()
     def sample_actions(
-        self,
-        input_ids: torch.LongTensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        pre_action: Optional[torch.Tensor] = None,
-        cmd: Optional[torch.Tensor] = None,
-        max_new_tokens: int = 50,
+            self,
+            input_ids: torch.LongTensor,
+            attention_mask: Optional[torch.Tensor] = None,
+            position_ids: Optional[torch.LongTensor] = None,
+            pre_action: Optional[torch.Tensor] = None,
+            cmd: Optional[torch.Tensor] = None,
+            max_new_tokens: int = 50,
     ) -> torch.LongTensor:
         r"""
         Autoregressively sample an action sequence given a VLM context.
@@ -3253,19 +3261,19 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
             torch.Tensor: Generated action sequence of shape [batch_size, max_new_tokens]
         """
         self.eval()
-        
+
         device = input_ids.device
         batch_size = input_ids.shape[0]
-        
+
         # Initial VLM embeddings from context
         vlm_input_ids = input_ids
         current_vlm_h = self.vlm.model.embed_tokens(vlm_input_ids)
         vlm_seq_len = current_vlm_h.shape[1]
-        
+
         vlm_position_ids = position_ids
         if vlm_position_ids is None:
             vlm_position_ids = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0)
-            
+
         # Create state token embedding
         state_input = torch.cat([pre_action.view(batch_size, -1), cmd], dim=1)
         state_token_embedding = self.state_projector(state_input).unsqueeze(1)
@@ -3276,6 +3284,7 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
         for _ in range(max_new_tokens):
             action_seq_len_no_state = action_ids.shape[1]
             action_token_embeds = self.action_expert.embed_tokens(action_ids)
+            action_token_embeds = self.action_embed_projector(action_token_embeds)
             current_action_h = torch.cat([state_token_embedding, action_token_embeds], dim=1)
             action_seq_len = current_action_h.shape[1]
 
@@ -3286,7 +3295,7 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
                 vlm_input_ids, batch_size, device, current_vlm_h.dtype,
                 action_is_causal=True
             )
-            
+
             # Pass through shared layers
             step_vlm_h, step_action_h = current_vlm_h, current_action_h
             for shared_layer in self.shared_layers:
@@ -3301,14 +3310,14 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
             action_logits = self.action_lm_head(final_action_h)
             next_token_logits = action_logits[:, -1, :]
             next_token_id = torch.argmax(next_token_logits, dim=-1).unsqueeze(-1)
-            
+
             # Append generated token
             action_ids = torch.cat([action_ids, next_token_id], dim=1)
-            
+
             # Stop if <eoa> is generated
             if torch.any(next_token_id == self.eoa_token_id):
                 break
-        
+
         return action_ids
 
     def get_input_embeddings(self):
@@ -3339,7 +3348,8 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
         for param in self.action_lm_head.parameters():
             param.requires_grad = True
 
-    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, attention_mask=None, inputs_embeds=None, **kwargs):
+    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, attention_mask=None, inputs_embeds=None,
+                                      **kwargs):
         """Prepare inputs for generation by delegating to VLM."""
         # Note: Generation for this model is non-trivial as it requires generating from two heads.
         # This is a placeholder implementation.
@@ -3354,17 +3364,17 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
 
     @torch.no_grad()
     def sample_actions_with_kv_cache(
-        self,
-        input_ids: torch.LongTensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        pre_action: Optional[torch.Tensor] = None,
-        cmd: Optional[torch.Tensor] = None,
-        max_new_tokens: int = 50,
+            self,
+            input_ids: torch.LongTensor,
+            attention_mask: Optional[torch.Tensor] = None,
+            position_ids: Optional[torch.LongTensor] = None,
+            pre_action: Optional[torch.Tensor] = None,
+            cmd: Optional[torch.Tensor] = None,
+            max_new_tokens: int = 50,
     ) -> torch.LongTensor:
         r"""
         Autoregressively sample an action sequence with VLM KV-cache optimization.
-        
+
         This method pre-computes and caches the VLM's Key and Value states, then during
         autoregressive generation, only processes the Action Expert's Query states which
         attend to the cached VLM K/V and growing Action K/V context.
@@ -3381,27 +3391,28 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
             torch.Tensor: Generated action sequence of shape [batch_size, generated_length]
         """
         self.eval()
-        
+
         device = input_ids.device
         batch_size = input_ids.shape[0]
-        
+
         # Initial VLM embeddings from context
         vlm_input_ids = input_ids
         vlm_initial_hidden_states = self.vlm.model.embed_tokens(vlm_input_ids)
         vlm_seq_len = vlm_initial_hidden_states.shape[1]
-        
+
         vlm_position_ids = position_ids
         if vlm_position_ids is None:
-            vlm_position_ids = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
+            vlm_position_ids = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(
+                batch_size, -1)
 
         # --- Pre-compute and cache VLM K and V states ---
         vlm_k_rope_cache, vlm_v_cache = [], []
-        
+
         current_vlm_h_for_cache = vlm_initial_hidden_states
         _num_heads = self.vlm.model.layers[0].self_attn.num_heads
         _head_dim = self.vlm.model.layers[0].self_attn.head_dim
         _num_key_value_heads = self.vlm.model.layers[0].self_attn.num_key_value_heads
-        
+
         # Create VLM attention mask (bidirectional for VLM context)
         from transformers.modeling_attn_mask_utils import _prepare_4d_causal_attention_mask
         vlm_attention_mask_4d = _prepare_4d_causal_attention_mask(
@@ -3411,19 +3422,23 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
         # Cache VLM K/V for all layers
         for vlm_layer in self.vlm.model.layers:
             normed_vlm_h = vlm_layer.input_layernorm(current_vlm_h_for_cache)
-            
-            q_vlm = vlm_layer.self_attn.q_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_heads, _head_dim).transpose(1, 2)
-            k_vlm = vlm_layer.self_attn.k_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_key_value_heads, _head_dim).transpose(1, 2)
-            v_vlm = vlm_layer.self_attn.v_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_key_value_heads, _head_dim).transpose(1, 2)
-            
+
+            q_vlm = vlm_layer.self_attn.q_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_heads,
+                                                                  _head_dim).transpose(1, 2)
+            k_vlm = vlm_layer.self_attn.k_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_key_value_heads,
+                                                                  _head_dim).transpose(1, 2)
+            v_vlm = vlm_layer.self_attn.v_proj(normed_vlm_h).view(batch_size, vlm_seq_len, _num_key_value_heads,
+                                                                  _head_dim).transpose(1, 2)
+
             cos, sin = vlm_layer.self_attn.rotary_emb(v_vlm, seq_len=vlm_seq_len)
             _, k_vlm_rope = apply_rotary_pos_emb(q_vlm, k_vlm, cos, sin, vlm_position_ids, unsqueeze_dim=1)
-            
+
             vlm_k_rope_cache.append(k_vlm_rope)
             vlm_v_cache.append(v_vlm)
-            
+
             # Forward through the layer to get next layer's input
-            layer_outputs = vlm_layer(current_vlm_h_for_cache, attention_mask=vlm_attention_mask_4d, position_ids=vlm_position_ids)
+            layer_outputs = vlm_layer(current_vlm_h_for_cache, attention_mask=vlm_attention_mask_4d,
+                                      position_ids=vlm_position_ids)
             current_vlm_h_for_cache = layer_outputs[0]
 
         # --- Initialize action generation ---
@@ -3437,16 +3452,16 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
         # --- Autoregressive generation with KV cache ---
         for step in range(max_new_tokens):
             current_action_seq_len = action_ids.shape[1]
-            
+
             # Get embeddings for current action sequence
             action_token_embeds = self.action_expert.embed_tokens(action_ids)
             if hasattr(self, 'action_embed_projector'):
                 action_token_embeds = self.action_embed_projector(action_token_embeds)
-            
+
             # Combine state token with action tokens
             current_action_h = torch.cat([state_token_embedding, action_token_embeds], dim=1)
             action_seq_len_with_state = current_action_h.shape[1]
-            
+
             # Create attention mask for current step (action is causal)
             combined_attention_mask_4d = Emu3Pi0.create_causal_style_attention_mask(
                 vlm_seq_len, action_seq_len_with_state, attention_mask,
@@ -3458,7 +3473,7 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
             # Process through shared layers with KV cache
             for layer_idx in range(len(self.shared_layers)):
                 shared_layer = self.shared_layers[layer_idx]
-                
+
                 # Use the existing forward_with_cache method from Emu3Pi0SharedLayer
                 current_action_h = shared_layer.forward_with_cache(
                     current_action_h,
@@ -3475,13 +3490,15 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
             action_logits = self.action_lm_head(final_action_h)
             next_token_logits = action_logits[:, -1, :]  # Last position
             next_token_id = torch.argmax(next_token_logits, dim=-1).unsqueeze(-1)
-            
+
             # Append generated token
             action_ids = torch.cat([action_ids, next_token_id], dim=1)
-            
+
             # Stop if <eoa> is generated
             # if torch.any(next_token_id == self.eoa_token_id):
             #     break
-        
+
         return action_ids
+
+
 
