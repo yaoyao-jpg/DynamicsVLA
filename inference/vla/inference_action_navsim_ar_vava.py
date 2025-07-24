@@ -8,7 +8,7 @@ from torch.utils.data.distributed import DistributedSampler
 from transformers import LogitsProcessor
 
 # project root
-project_root = "/mnt/vdb1/shuyao_shang/VLA_Emu_Huawei"
+project_root = "/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei"
 
 # Add the 'train' directory for importing DataArguments
 train_dir = os.path.join(project_root, 'train')
@@ -46,7 +46,7 @@ def parse_args():
     parser.add_argument("--output_dir", required=True, type=str, help="Directory to save inference results.")
     parser.add_argument("--test_data_pkl", required=True, type=str, help="Path to the test data meta pickle file.")
     parser.add_argument("--token_yaml", type=str,
-                        default="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/processed_data/scene_files/scene_filter/navtest.yaml"
+                        default="data/navsim/processed_data/scene_files/scene_filter/navtest.yaml"
                         , help="Path to the token YAML file for naming outputs.")
     parser.add_argument("--num_workers", type=int, default=12, help="Number of dataloader workers.")
     return parser.parse_args()
@@ -74,7 +74,7 @@ def main():
         driving=True,
         use_previous_actions=True,
         actions_format="fast",
-        action_tokenizer_path="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/pretrained_models/fast",
+        action_tokenizer_path="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/pretrained_models/fast",
         frames=1,
         action_frames=8,
         action_dim=3,
@@ -88,7 +88,7 @@ def main():
     # 2. Load Tokenizer and Dataset (Identical to training)
     # ========================================================================================
     # This model path is used for tokenizer config, not model weights
-    vlm_model_path_for_tokenizer = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node"
+    vlm_model_path_for_tokenizer = "/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node"
     tokenizer = Emu3Tokenizer.from_pretrained(
         vlm_model_path_for_tokenizer,
         model_max_length=1400,  # From train script
@@ -147,7 +147,7 @@ def main():
     with open(args.token_yaml, 'r') as f:
         token_list = yaml.safe_load(f)['tokens']
 
-    norm_stats_path = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/configs/normalizer_navsim_trainval/norm_stats.json"
+    norm_stats_path = "/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/configs/normalizer_navsim_trainval/norm_stats.json"
     norm_cfg = json.load(open(norm_stats_path, 'r'))
     action_low = torch.tensor(norm_cfg['norm_stats']['libero']['q01'], device=device)
     action_high = torch.tensor(norm_cfg['norm_stats']['libero']['q99'], device=device)
@@ -193,11 +193,11 @@ def main():
             processed_outputs = last_token_id_tensor - predicted_action_tokens
 
             # Bebug print
-            print("predicted_action_tokens: ", predicted_action_tokens)
-            print("processed_outputs: ", processed_outputs)
+            # print("predicted_action_tokens: ", predicted_action_tokens)
+            # print("processed_outputs: ", processed_outputs)
 
             # Remove batch dimension and convert to list for action tokenizer
-            processed_output_list = processed_outputs.squeeze(0).cpu().numpy().tolist()
+            processed_output_list = processed_outputs.cpu().numpy().tolist()
 
             # Decode using action tokenizer with proper parameters
             predicted_action = action_tokenizer.decode(
@@ -206,8 +206,8 @@ def main():
                 action_dim=data_args.action_dim
             )[0]  # Take first item from batch
 
-            print("predicted_action: ", predicted_action)
-            print()
+            # print("predicted_action: ", predicted_action)
+            # print()
 
             # Convert to tensor for denormalization
             predicted_action = torch.tensor(predicted_action, dtype=torch.float32, device=device)
