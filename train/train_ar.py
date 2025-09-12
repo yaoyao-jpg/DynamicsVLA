@@ -21,7 +21,7 @@ from transformers import AutoModel,Trainer
 from datasets import Emu3WorldModelDataset
 from datasets import Emu3RealRobotDataset
 from datasets import Emu3DrivingDataset
-from datasets import Emu3DrivingVAVADataset
+from datasets import Emu3DrivingVAVADataset, Emu3DrivingVAVA_AR_Dataset
 from torch.utils.data import WeightedRandomSampler, DataLoader
 
 class WeightedSamplerTrainer(Trainer):
@@ -126,18 +126,20 @@ def get_dataset(data_args, tokenizer):
     elif data_args.real_robot:
         return Emu3RealRobotDataset(data_args, tokenizer=tokenizer)
     elif data_args.driving:
-        return Emu3DrivingVAVADataset(data_args, tokenizer=tokenizer)
+        # 使用专为 AutoRegressive 设计的数据集：输出 vlm_input_ids + action_input_ids
+        return Emu3DrivingVAVA_AR_Dataset(data_args, tokenizer=tokenizer)
     return Emu3SFTDataset(data_args, tokenizer=tokenizer)
 
 def get_dataset_split(data_args, tokenizer):
     if data_args.post_training:
         full_dataset = Emu3WorldModelDataset(data_args, tokenizer=tokenizer)
     elif data_args.driving:
-        full_dataset = Emu3DrivingVAVADataset(data_args, tokenizer=tokenizer)
+        full_dataset = Emu3DrivingVAVA_AR_Dataset(data_args, tokenizer=tokenizer)
     else:
         full_dataset = Emu3SFTDataset(data_args, tokenizer=tokenizer)
     split = full_dataset.train_test_split(test_size=0.05, seed=42)
     return split["train"], split["test"]
+
 
 def update_configs(model_config, args, fields):
     cross_update = lambda a, b, field_name: (

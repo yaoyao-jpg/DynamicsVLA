@@ -1,3 +1,4 @@
+import json
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -107,13 +108,32 @@ class TrainingArguments(tf.TrainingArguments):
     freeze_vlm: bool = field(default=False)  # 新增：是否冻结VLM参数
 
 def load_model(model_args, model_config, training_args):
-    # 初始化 Pi0 模型
-    model = Emu3Pi0(config=model_config, pretrain_vlm_path = model_args.model_name_or_path)
+    # 判断是不是本来就是Emu3Pi0模型
+    with open(osp.join(model_args.model_name_or_path, "config.json"), "r") as f:
+        config = json.load(f)
+    if config.get("model_type") == "Emu3Pi0":
+        # 直接读取这个模型
+        model_config = Emu3Pi0Config.from_pretrained(os.path.join(model_args.model_name_or_path, "config.json"))
+        model, loading_info = Emu3Pi0.from_pretrained(
+            model_args.model_name_or_path,
+            config=model_config,
+            pretrain_vlm_path="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node",
+            attn_implementation="sdpa",
+            torch_dtype=torch.bfloat16,
+            trust_remote_code=True,
+            output_loading_info=True
+        )
+        print("Missing keys in Emu3Pi0 model:", loading_info["missing_keys"])
+        print("Unexpected keys in Emu3Pi0 model:", loading_info["unexpected_keys"])
+        print("Mismatched sizes in Emu3Pi0 model:", loading_info.get("mismatched_keys", "N/A"))
+    else:
+        # 初始化 Pi0 模型
+        model = Emu3Pi0(config=model_config, pretrain_vlm_path = model_args.model_name_or_path)
 
-    # 冻结VLM参数（如果指定）
-    if training_args.freeze_vlm:
-        print("Freezing VLM parameters...")
-        model.freeze_vlm()
+        # 冻结VLM参数（如果指定）
+        if training_args.freeze_vlm:
+            print("Freezing VLM parameters...")
+            model.freeze_vlm()
 
     return model
 

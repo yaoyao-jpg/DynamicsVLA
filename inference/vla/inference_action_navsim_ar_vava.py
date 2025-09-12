@@ -23,7 +23,7 @@ if emu3_path not in sys.path:
 from transformers import AutoProcessor
 from emu3.mllm import Emu3Tokenizer, Emu3AutoRegressive, Emu3Pi0Config
 from train_ar import DataArguments  # Import from training script
-from datasets import Emu3DrivingVAVADataset  # Import from training script
+from datasets import Emu3DrivingVAVA_AR_Dataset  # Use AR-tailored dataset
 
 
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):
@@ -104,10 +104,10 @@ def main():
 
     # Setup token mapping and constraints (critical for action decoding)
     last_token_id = tokenizer.pad_token_id - 1
-    allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size, last_token_id + 1)) + [
-        151845]  # EOA token
+    allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size, last_token_id + 1)) + [151845]  # EOA token
+    logits_processor = [ActionIDConstraintLogitsProcessor(allowed_token_ids)]
 
-    dataset = Emu3DrivingVAVADataset(data_args, tokenizer=tokenizer)
+    dataset = Emu3DrivingVAVA_AR_Dataset(data_args, tokenizer=tokenizer)
 
     # ========================================================================================
     # 3. Setup DataLoader with DistributedSampler
@@ -171,30 +171,25 @@ def main():
         # Ground truth is also in the batch, useful for debugging
         gt_action = batch.get("action")
 
-        # Generate action tokens using the autoregressive model
+        # Generate action tokens (cache-based VLM) using AR.generate_actions
         with torch.no_grad():
-            # For autoregressive models, we typically generate a fixed number of tokens
-            # The tokens will then be decoded to actions using the action tokenizer
-            max_new_tokens = 50  # Based on other inference scripts
-
-            predicted_action_tokens = model.sample_actions(
-                input_ids=batch["input_ids"],
-                attention_mask=batch["attention_mask"],
+            generated = model.generate_actions(
+                vlm_input_ids=batch["vlm_input_ids"],
+                vlm_attention_mask=batch.get("vlm_attention_mask", None),
                 pre_action=batch["pre_action"].to(torch.bfloat16),
                 cmd=batch["cmd"].to(torch.bfloat16),
-                max_new_tokens=max_new_tokens,
+                max_new_tokens=15,  # will stop early at <eoa>
+                do_sample=False,
+                logits_processor=logits_processor,
             )
 
-            # remove the first token and the last token
-            predicted_action_tokens = predicted_action_tokens[:, 1:-1]
+            # strip <boa> and <eoa>
+            # generated shape: [B, L], content: <boa> ... <eoa>
+            predicted_action_tokens = generated[:, 1:-1]
 
             # Convert model's token ids back to action tokenizer's token space
             last_token_id_tensor = torch.tensor(last_token_id, dtype=predicted_action_tokens.dtype, device=device)
             processed_outputs = last_token_id_tensor - predicted_action_tokens
-
-            # Bebug print
-            # print("predicted_action_tokens: ", predicted_action_tokens)
-            # print("processed_outputs: ", processed_outputs)
 
             # Remove batch dimension and convert to list for action tokenizer
             processed_output_list = processed_outputs.cpu().numpy().tolist()
@@ -205,9 +200,6 @@ def main():
                 time_horizon=data_args.action_frames,
                 action_dim=data_args.action_dim
             )[0]  # Take first item from batch
-
-            # print("predicted_action: ", predicted_action)
-            # print()
 
             # Convert to tensor for denormalization
             predicted_action = torch.tensor(predicted_action, dtype=torch.float32, device=device)

@@ -8,7 +8,7 @@ NGPUS=8
 
 DATAPATH='/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl'
 ACTION_TOKENIZER_PATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/pretrained_models/fast"
-EXP_NAME=train_navsim_ar_vava_fixed
+EXP_NAME=train_navsim_ar_vava_fixed_10k
 
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONPATH"
@@ -38,7 +38,7 @@ export PYTHONPATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONP
 #    --tf32 True \
 #    --data_path ${DATAPATH} \
 #    --freeze_vlm False \
-#    --max_steps 4000 \
+#    --max_steps 10000 \
 #    --dataloader_num_workers 12 \
 #    --lr_scheduler_type cosine_with_min_lr \
 #    --warmup_steps 50 \
@@ -51,7 +51,7 @@ export PYTHONPATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONP
 #    --gradient_checkpointing True \
 #    --gradient_accumulation_steps 1 \
 #    --save_strategy steps \
-#    --save_steps 1000 \
+#    --save_steps 5000 \
 #    --eval_strategy no \
 #    --apply_loss_on_only_vision True \
 #    --apply_loss_on_only_action False \
@@ -68,7 +68,7 @@ export PYTHONPATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONP
 #    --report_to tensorboard \
 
 # inference
- torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_ar_vava.py \
+torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_ar_vava.py \
      --emu_hub logs/${EXP_NAME} \
      --output_dir logs/${EXP_NAME}/json_output \
      --test_data_pkl /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl
