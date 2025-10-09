@@ -8,7 +8,7 @@ from torch.utils.data.distributed import DistributedSampler
 from transformers import LogitsProcessor
 
 # project root
-project_root = "/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei"
+project_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
 
 # Add the 'train' directory for importing DataArguments
 train_dir = os.path.join(project_root, 'train')
@@ -74,7 +74,7 @@ def main():
         driving=True,
         use_previous_actions=True,
         actions_format="fast",
-        action_tokenizer_path="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/pretrained_models/fast",
+        action_tokenizer_path="/sda1/shuyao_shang/VLA_Emu_Huawei/pretrained_models/fast",
         frames=1,
         action_frames=8,
         action_dim=3,
@@ -88,7 +88,7 @@ def main():
     # 2. Load Tokenizer and Dataset (Identical to training)
     # ========================================================================================
     # This model path is used for tokenizer config, not model weights
-    vlm_model_path_for_tokenizer = "/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node"
+    vlm_model_path_for_tokenizer = "/sda1/shuyao_shang/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node"
     tokenizer = Emu3Tokenizer.from_pretrained(
         vlm_model_path_for_tokenizer,
         model_max_length=1400,  # From train script
@@ -147,7 +147,7 @@ def main():
     with open(args.token_yaml, 'r') as f:
         token_list = yaml.safe_load(f)['tokens']
 
-    norm_stats_path = "/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/configs/normalizer_navsim_trainval/norm_stats.json"
+    norm_stats_path = "/sda1/shuyao_shang/VLA_Emu_Huawei/configs/normalizer_navsim_trainval/norm_stats.json"
     norm_cfg = json.load(open(norm_stats_path, 'r'))
     action_low = torch.tensor(norm_cfg['norm_stats']['libero']['q01'], device=device)
     action_high = torch.tensor(norm_cfg['norm_stats']['libero']['q99'], device=device)

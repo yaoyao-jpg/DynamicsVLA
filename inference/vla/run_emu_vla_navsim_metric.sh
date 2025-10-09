@@ -1,9 +1,12 @@
-export PYTHONPATH=/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/inference/navsim/navsim:$PYTHONPATH
+export PYTHONPATH=/sda1/shuyao_shang/VLA_Emu_Huawei/inference/navsim/navsim:$PYTHONPATH
+TRAIN_TEST_SPLIT=navtest
+CACHE_PATH=/sda1/shuyao_shang/navsim_workspace/exp/metric_cache_test
 
-# 执行推理脚本
-python inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
-  train_test_split=navtest \
+exp_name=train_navsim_ar_vava_wo_vlm_loss_10k
+
+python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score_one_stage.py \
+  train_test_split=$TRAIN_TEST_SPLIT \
   agent=emu_vla_agent \
-  agent.experiment_path=/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/logs/train_navsim_ar_grpo/checkpoint-4000/json_output \
-  experiment_name=train_navsim_ar_grpo/checkpoint-4000/json_output \
-  metric_cache_path=/mnt/vdb1/shuyao.shang/data/navsim_workspace/exp/metric_cache \
+  agent.experiment_path=/sda1/shuyao_shang/VLA_Emu_Huawei/logs/$exp_name/json_output \
+  experiment_name=$exp_name \
+  metric_cache_path=$CACHE_PATH

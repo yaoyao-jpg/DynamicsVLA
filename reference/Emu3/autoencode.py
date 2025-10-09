@@ -7,7 +7,7 @@ from PIL import Image
 import torch
 from transformers import AutoModel, AutoImageProcessor
 
-MODEL_HUB = "BAAI/Emu3-VisionTokenizer"
+MODEL_HUB = "/sda1/shuyao_shang/VLA_Emu_Huawei/pretrained_models/Emu3-VisionTokenizer"
 
 model = AutoModel.from_pretrained(MODEL_HUB, trust_remote_code=True).eval().cuda()
 processor = AutoImageProcessor.from_pretrained(MODEL_HUB, trust_remote_code=True)

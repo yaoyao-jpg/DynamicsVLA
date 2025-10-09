@@ -41,6 +41,7 @@ else:
         "Emu3QFormer",
         "Emu3AutoRegressive",
         "Emu3CA",
+        "Emu3LatentActionTokenizer",
     ]
 
 if TYPE_CHECKING:
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
             Emu3QFormer,
             Emu3AutoRegressive,
             Emu3CA,
+            Emu3LatentActionTokenizer,
         )
 
 else:

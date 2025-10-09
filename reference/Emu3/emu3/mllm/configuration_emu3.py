@@ -147,6 +147,8 @@ class Emu3Config(PretrainedConfig):
         eoi_token_id: int = 151853,
         eol_token_id: int = 151846,
         eof_token_id: int = 151847,
+        bod_token_id: int = 151842,
+        eod_token_id: int = 151843,
         image_area: int = 720 * 720, 
         pretraining_tp: int = 1,
         tie_word_embeddings: bool = False,
@@ -184,6 +186,8 @@ class Emu3Config(PretrainedConfig):
         self.eoi_token_id = eoi_token_id
         self.eol_token_id = eol_token_id
         self.eof_token_id = eof_token_id
+        self.bod_token_id = bod_token_id
+        self.eod_token_id = eod_token_id
         self.image_area = image_area
         self.qkv_bias = qkv_bias
 
@@ -332,6 +336,8 @@ class Emu3MoEConfig(PretrainedConfig):
         eoi_token_id: int = 151853,
         eol_token_id: int = 151846,
         eof_token_id: int = 151847,
+        bod_token_id: int = 151842,
+        eod_token_id: int = 151843,
         boa_token_id: int = 151844,
         image_area: int = 720 * 720, 
         pretraining_tp: int = 1,
@@ -374,6 +380,8 @@ class Emu3MoEConfig(PretrainedConfig):
         self.eoi_token_id = eoi_token_id
         self.eol_token_id = eol_token_id
         self.eof_token_id = eof_token_id
+        self.bod_token_id = bod_token_id
+        self.eod_token_id = eod_token_id
         self.image_area = image_area
 
         self.action_experts = action_experts
@@ -458,6 +466,8 @@ class Emu3Pi0Config(PretrainedConfig):
         eoi_token_id: int = 151853,
         eol_token_id: int = 151846,
         eof_token_id: int = 151847,
+        bod_token_id: int = 151842,
+        eod_token_id: int = 151843,
         boa_token_id: int = 151844,
         image_area: int = 720 * 720,
         pretraining_tp: int = 1,
@@ -506,6 +516,8 @@ class Emu3Pi0Config(PretrainedConfig):
         self.eoi_token_id = eoi_token_id
         self.eol_token_id = eol_token_id
         self.eof_token_id = eof_token_id
+        self.bod_token_id = bod_token_id
+        self.eod_token_id = eod_token_id
         self.boa_token_id = boa_token_id
         self.image_area = image_area
         self.vision_loss_weight = vision_loss_weight
@@ -536,6 +548,8 @@ class Emu3Pi0Config(PretrainedConfig):
                 eoi_token_id=eoi_token_id,
                 eol_token_id=eol_token_id,
                 eof_token_id=eof_token_id,
+                bod_token_id=bod_token_id,
+                eod_token_id=eod_token_id,
                 boa_token_id=boa_token_id,
                 image_area=image_area,
                 pretraining_tp=pretraining_tp,
@@ -573,6 +587,8 @@ class Emu3Pi0Config(PretrainedConfig):
                 eoi_token_id=eoi_token_id,
                 eol_token_id=eol_token_id,
                 eof_token_id=eof_token_id,
+                bod_token_id=bod_token_id,
+                eod_token_id=eod_token_id,
                 image_area=image_area,
                 pretraining_tp=pretraining_tp,
                 tie_word_embeddings=tie_word_embeddings,

@@ -195,6 +195,14 @@ def train():
     print("Unexpected keys in Emu3AutoRegressive:", loading_info.get("unexpected_keys"))
     print("Mismatched sizes in Emu3AutoRegressive:", loading_info.get("mismatched_keys"))
 
+    # Enable gradient checkpointing on the base policy model if requested
+    if getattr(training_args, "gradient_checkpointing", False):
+        try:
+            base_model.gradient_checkpointing_enable()
+            print("[GRPO] Enabled gradient checkpointing on base policy model.")
+        except Exception as e:
+            print(f"[GRPO] Failed to enable gradient checkpointing on base model: {e}")
+
     # Load ref AR model
     ref_model, loading_info = Emu3AutoRegressive.from_pretrained(
         model_args.model_name_or_path,

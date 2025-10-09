@@ -8,6 +8,8 @@
   "eof_token_id": 151847,
   "eoi_token_id": 151853,
   "eol_token_id": 151846,
+  "bod_token_id": 151842,
+  "eod_token_id": 151843,
   "eos_token_id": 151850,
   "hidden_act": "silu",
   "hidden_size": 4096,

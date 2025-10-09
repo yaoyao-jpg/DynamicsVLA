@@ -157,13 +157,14 @@ def main():
             )
 
         # De-normalize the predicted action and remove batch dimension
-        action_denorm = 0.5 * (predicted_action.squeeze(0) + 1) * (action_high - action_low) + action_low
+        # action_denorm = 0.5 * (predicted_action.squeeze(0) + 1) * (action_high - action_low) + action_low
+        action_denorm = predicted_action.squeeze(0) # [8, 3]
         
         # Prepare data for saving for the single item in the batch
         token_name = token_list[original_idx]
         
         output_dict = {
-            "action": action_denorm.cpu().numpy().tolist()
+            "action": action_denorm.float().cpu().numpy().tolist()
         }
 
         # For debugging, save the ground truth action as well

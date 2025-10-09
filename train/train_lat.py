@@ -1,0 +1,179 @@
+import warnings
+warnings.filterwarnings("ignore")
+
+import os
+import os.path as osp
+import pathlib
+from dataclasses import dataclass, field
+from typing import Optional, List, Tuple
+
+import torch
+import transformers as tf
+from torch.utils.data import Subset
+
+# Local imports (dataset + tokenizer)
+import sys
+
+# Add reference/Emu3 to path to load tokenizer, mirroring train_ar.py
+current_dir = os.path.dirname(os.path.abspath(__file__))
+parent_dir = os.path.dirname(current_dir)
+sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
+
+from emu3.mllm import Emu3Tokenizer  # noqa: E402
+from emu3.mllm import Emu3Config, Emu3LatentActionTokenizer
+from datasets import Emu3Driving_LatentActionTokenizer_Dataset  # noqa: E402
+
+
+@dataclass
+class ModelArguments:
+    """Arguments for model/tokenizer loading."""
+    model_name_or_path: Optional[str] = field(default="BAAI/Emu3-Gen")
+    model_config_path: Optional[str] = field(default=None)  # If provided, load config from here
+
+
+@dataclass
+class DataArguments:
+    """Arguments specific to data and dataset construction."""
+    data_path: Optional[str] = field(default=None)
+    null_prompt_prob: float = field(default=0.05)
+    apply_loss_on_only_vision: bool = field(default=True)
+    apply_loss_on_only_text: bool = field(default=False)
+    apply_loss_on_only_action: bool = field(default=False)
+    ignore_index: int = field(default=-100)
+    visual_token_pattern: str = field(default="<|visual token {token_id:0>6d}|>")
+    codebook_size: Optional[int] = field(default=32768)
+    frames: int = field(default=1)
+    VL: bool = field(default=False)
+    actions: bool = field(default=False)
+    actions_format: str = field(default="openvla")
+    action_frames: int = field(default=8)
+    use_gripper: bool = field(default=False)
+    action_tokenizer_path: Optional[str] = field(default=None)
+    video_format: str = field(default=None)
+    random_frame_sampling: bool = field(default=True)
+    raw_image: bool = field(default=False)
+    post_training: bool = field(default=False)
+    datasets_weight: bool = field(default=False)
+    without_text: bool = field(default=False)
+    real_robot: bool = field(default=False)
+    driving: bool = field(default=False)
+    use_previous_actions: bool = field(default=False)
+    use_only_lidar: bool = field(default=False)
+    use_lidar_and_image: bool = field(default=False)
+    use_flip: bool = field(default=False)
+    cur_frame_idx: int = field(default=3)
+    action_dim: int = field(default=3)  # Action dimension for Pi0 model
+    pre_action_frames: int = field(default=3)
+
+
+@dataclass
+class TrainingArguments(tf.TrainingArguments):
+    """HF Trainer training arguments with sensible defaults for this task."""
+    report_to: List[str] = field(default_factory=list)
+    remove_unused_columns: bool = field(default=False)
+    min_learning_rate: Optional[float] = field(default=None)
+    attn_type: Optional[str] = field(default="fa2")
+    image_area: Optional[int] = field(default=None)
+    max_position_embeddings: Optional[int] = field(default=None)
+    from_scratch: bool = field(default=False)
+    dataloader_num_workers: Optional[int] = field(default=0)
+    evaluation_strategy: str = field(default="steps")  # or "epoch"
+    eval_steps: Optional[int] = field(default=1000)     # 每 1000 step 验证一次
+    per_device_eval_batch_size: Optional[int] = field(default=1)
+    eval_accumulation_steps: Optional[int] = field(default=1)
+
+
+
+"""
+Training entry for Emu3LatentActionTokenizer (encoder-decoder with VQ bottleneck).
+"""
+
+
+def get_dataset(data_args: DataArguments, tokenizer: Emu3Tokenizer):
+    if not data_args.driving:
+        raise NotImplementedError("Only driving dataset is supported for latent action tokenizer training.")
+    return Emu3Driving_LatentActionTokenizer_Dataset(data_args, tokenizer=tokenizer)
+
+
+def get_dataset_split(full_dataset, test_size: float = 0.05, seed: int = 42) -> Tuple[Subset, Subset]:
+    if hasattr(full_dataset, "train_test_split"):
+        split = full_dataset.train_test_split(test_size=test_size, seed=seed)
+        return split["train"], split["test"]
+
+    # Generic split if dataset has no built-in splitter
+    size = len(full_dataset)
+    indices = torch.randperm(size, generator=torch.Generator().manual_seed(seed))
+    split_idx = int(size * (1 - test_size))
+    train_indices = indices[:split_idx]
+    val_indices = indices[split_idx:]
+    return Subset(full_dataset, train_indices), Subset(full_dataset, val_indices)
+
+def update_configs(model_config, args, fields):
+    cross_update = lambda a, b, field_name: (
+        setattr(b, field_name, getattr(a, field_name))
+        if getattr(b, field_name, None) is None else
+        setattr(a, field_name, getattr(b, field_name))
+    )
+
+    for f in fields:
+        cross_update(model_config, args, f)
+
+def load_model(model_config: Emu3Config, model_name_or_path: str) -> Emu3LatentActionTokenizer:
+    return Emu3LatentActionTokenizer(config=model_config, pretrain_vlm_path=model_name_or_path)
+
+
+def train():
+    # Parse arguments
+    parser = tf.HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
+    model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+
+    # Logging directory configuration
+    os.environ["WANDB_DIR"] = osp.join(training_args.output_dir, "wandb")
+
+    # Load tokenizer
+    tokenizer = Emu3Tokenizer.from_pretrained(
+        model_args.model_name_or_path,
+        model_max_length=training_args.max_position_embeddings,
+        padding_side="right",
+        use_fast=False,
+    )
+
+    # Dataset
+    full_dataset = get_dataset(data_args, tokenizer)
+    train_dataset, eval_dataset = get_dataset_split(full_dataset)
+
+    # Load Model configuration (Emu3Config)
+    model_config = Emu3Config.from_pretrained(model_args.model_config_path)
+
+    # Update selected fields from training args/data args
+    update_configs(model_config, training_args, ["image_area", "max_position_embeddings"]) 
+    model_config.ignore_index = getattr(data_args, "ignore_index", -100)
+    if training_args.bf16:
+        model_config.torch_dtype = torch.bfloat16
+
+    # Instantiate model
+    model = load_model(model_config, model_args.model_name_or_path)
+
+    # Trainer setup
+    trainer = tf.Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_dataset,
+        eval_dataset=eval_dataset,
+        tokenizer=tokenizer,
+    )
+
+    # Train
+    if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
+        trainer.train(resume_from_checkpoint=True)
+    else:
+        trainer.train()
+
+    # Save state and (future) model
+    trainer.save_state()
+    torch.cuda.synchronize()
+    trainer.save_model(training_args.output_dir)
+
+
+if __name__ == "__main__":
+    train()

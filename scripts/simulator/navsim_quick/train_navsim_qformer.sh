@@ -8,7 +8,7 @@ NGPUS=8
 
 DATAPATH='/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl'
 ACTION_TOKENIZER_PATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/pretrained_models/fast"
-EXP_NAME=train_navsim_qformer_vava
+EXP_NAME=train_navsim_qformer_anchor_vava_sym_kl
 
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONPATH"
@@ -38,7 +38,7 @@ torchrun \
     --tf32 True \
     --data_path ${DATAPATH} \
     --freeze_vlm False \
-    --max_steps 10000 \
+    --max_steps 4000 \
     --dataloader_num_workers 12 \
     --lr_scheduler_type cosine_with_min_lr \
     --warmup_steps 50 \
@@ -47,11 +47,11 @@ torchrun \
     --action_frames 8 \
     --max_position_embeddings 1400 \
     --seed 0 \
-    --logging_steps 10 \
+    --logging_steps 5 \
     --gradient_checkpointing True \
     --gradient_accumulation_steps 1 \
     --save_strategy steps \
-    --save_steps 5000 \
+    --save_steps 4000 \
     --eval_strategy no \
     --apply_loss_on_only_vision True \
     --apply_loss_on_only_action False \
