@@ -35,6 +35,9 @@ class LATTrainer(tf.Trainer):
         self._acc_sum = defaultdict(float)
         self._acc_n = 0
         self._micro_in_accum = 0
+        # Eval aggregation
+        self._eval_acc_sum = defaultdict(float)
+        self._eval_n = 0
 
     def _log_mean_and_reset(self):
         if self._acc_n == 0:
@@ -74,6 +77,33 @@ class LATTrainer(tf.Trainer):
         and call compute_loss(model, inputs), which fetches model outputs['loss'].
         """
         return []
+
+    def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
+        # Use default behavior for forward/eval
+        loss, logits, labels = super().prediction_step(model, inputs, prediction_loss_only, ignore_keys)
+        # Aggregate model._last_logs for eval metrics (e.g., ce_loss, vq_loss)
+        logs = getattr(model, "_last_logs", None)
+        if logs:
+            for k, v in logs.items():
+                try:
+                    self._eval_acc_sum[k] += float(v)
+                except Exception:
+                    pass
+            self._eval_n += 1
+        return loss, logits, labels
+
+    def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix: str = "eval"):
+        # Reset eval aggregators
+        self._eval_acc_sum.clear()
+        self._eval_n = 0
+        metrics = super().evaluate(eval_dataset=eval_dataset, ignore_keys=ignore_keys, metric_key_prefix=metric_key_prefix)
+        # Append averaged internal logs (e.g., ce_loss) to metrics
+        if self._eval_n > 0:
+            for k, s in self._eval_acc_sum.items():
+                metrics[f"{metric_key_prefix}_{k}"] = s / float(self._eval_n)
+        # Log combined metrics for consistency
+        self.log(metrics)
+        return metrics
 
 
 @dataclass
