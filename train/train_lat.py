@@ -66,6 +66,15 @@ class LATTrainer(tf.Trainer):
 
         return loss
 
+    @property
+    def label_names(self):
+        """
+        Force evaluation to compute loss even without explicit 'labels' in inputs.
+        Returning an empty list makes HF Trainer treat eval batches as having labels
+        and call compute_loss(model, inputs), which fetches model outputs['loss'].
+        """
+        return []
+
 
 @dataclass
 class ModelArguments:

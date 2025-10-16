@@ -4579,7 +4579,7 @@ class Emu3LatentActionTokenizer(Emu3PreTrainedModel):
 
         # Hyperparameters (with safe defaults)
         self.num_latent_tokens = int(getattr(config, "lat_num_tokens", 16))
-        self.vq_embed_dim = int(getattr(config, "lat_vq_embed_dim", 128))
+        self.vq_embed_dim = int(getattr(config, "lat_vq_embed_dim", 32))
         self.vq_codebook_size = int(getattr(config, "lat_codebook_size", 128))
         self.vq_beta = float(getattr(config, "lat_commitment_cost", 0.25))
 
