@@ -24,6 +24,49 @@ from emu3.mllm import Emu3Config, Emu3LatentActionTokenizer
 from datasets import Emu3Driving_LatentActionTokenizer_Dataset  # noqa: E402
 
 
+class LATTrainer(tf.Trainer):
+    """
+    Trainer that averages and logs model._last_logs (e.g., total_loss, ce_loss, vq_loss)
+    once per optimizer step, mimicking GRPOTrainer behavior.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from collections import defaultdict
+        self._acc_sum = defaultdict(float)
+        self._acc_n = 0
+        self._micro_in_accum = 0
+
+    def _log_mean_and_reset(self):
+        if self._acc_n == 0:
+            return
+        mean_logs = {k: (s / float(self._acc_n)) for k, s in self._acc_sum.items()}
+        acc = getattr(self, "accelerator", None)
+        is_main = acc.is_main_process if acc is not None else self.is_world_process_zero()
+        if is_main:
+            self.log(mean_logs)
+        self._acc_sum.clear()
+        self._acc_n = 0
+
+    def training_step(self, model, inputs):
+        loss = super().training_step(model, inputs)
+
+        logs = getattr(model, "_last_logs", None)
+        if logs:
+            for k, v in logs.items():
+                try:
+                    self._acc_sum[k] += float(v)
+                except Exception:
+                    pass
+            self._acc_n += 1
+
+        self._micro_in_accum += 1
+        gas = max(1, int(self.args.logging_steps * self.args.gradient_accumulation_steps))
+        if self._micro_in_accum % gas == 0:
+            self._log_mean_and_reset()
+
+        return loss
+
+
 @dataclass
 class ModelArguments:
     """Arguments for model/tokenizer loading."""
@@ -83,12 +126,6 @@ class TrainingArguments(tf.TrainingArguments):
     eval_accumulation_steps: Optional[int] = field(default=1)
 
 
-
-"""
-Training entry for Emu3LatentActionTokenizer (encoder-decoder with VQ bottleneck).
-"""
-
-
 def get_dataset(data_args: DataArguments, tokenizer: Emu3Tokenizer):
     if not data_args.driving:
         raise NotImplementedError("Only driving dataset is supported for latent action tokenizer training.")
@@ -121,7 +158,6 @@ def update_configs(model_config, args, fields):
 def load_model(model_config: Emu3Config, model_name_or_path: str) -> Emu3LatentActionTokenizer:
     return Emu3LatentActionTokenizer(config=model_config, pretrain_vlm_path=model_name_or_path)
 
-
 def train():
     # Parse arguments
     parser = tf.HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
@@ -143,7 +179,10 @@ def train():
     train_dataset, eval_dataset = get_dataset_split(full_dataset)
 
     # Load Model configuration (Emu3Config)
-    model_config = Emu3Config.from_pretrained(model_args.model_config_path)
+    if model_args.model_config_path:
+        model_config = Emu3Config.from_pretrained(model_args.model_config_path)
+    else:
+        model_config = Emu3Config.from_pretrained(model_args.model_name_or_path)
 
     # Update selected fields from training args/data args
     update_configs(model_config, training_args, ["image_area", "max_position_embeddings"]) 
@@ -154,8 +193,8 @@ def train():
     # Instantiate model
     model = load_model(model_config, model_args.model_name_or_path)
 
-    # Trainer setup
-    trainer = tf.Trainer(
+    # Trainer setup (logs ce_loss, vq_loss, total_loss per optimizer step)
+    trainer = LATTrainer(
         model=model,
         args=training_args,
         train_dataset=train_dataset,
@@ -164,15 +203,22 @@ def train():
     )
 
     # Train
-    if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
-        trainer.train(resume_from_checkpoint=True)
-    else:
-        trainer.train()
+    trainer.train()
 
-    # Save state and (future) model
-    trainer.save_state()
-    torch.cuda.synchronize()
+    # Save model
     trainer.save_model(training_args.output_dir)
+
+    # # Train
+    # if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
+    #     trainer.train(resume_from_checkpoint=True)
+    # else:
+    #     trainer.train()
+    #
+    # # Save state and (future) model
+    # trainer.save_state()
+    # torch.cuda.synchronize()
+    # trainer.save_model(training_args.output_dir)
+
 
 
 if __name__ == "__main__":

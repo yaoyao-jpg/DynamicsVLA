@@ -35,7 +35,7 @@
   "action_experts": false,
   "vision_loss_weight": 0.5,
   "action_config": {
-    "attention_dropout": 0.0,
+    "attention_dropout": 0.1,
     "hidden_act": "silu",
     "hidden_size": 4096,
     "initializer_range": 0.02,
@@ -53,6 +53,6 @@
     "use_cache": true,
     "action_dim": 7,
     "vision_loss_weight": 5.0,
-    "_attn_implementation":"flash_attention_2"
+    "_attn_implementation":"sdpa"
   }
 }
