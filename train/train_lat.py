@@ -69,19 +69,14 @@ class LATTrainer(tf.Trainer):
 
         return loss
 
-    @property
-    def label_names(self):
-        """
-        Force evaluation to compute loss even without explicit 'labels' in inputs.
-        Returning an empty list makes HF Trainer treat eval batches as having labels
-        and call compute_loss(model, inputs), which fetches model outputs['loss'].
-        """
-        return []
 
+    # 关键：评估阶段也强制使用 compute_loss，即使没有 labels
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
-        # Use default behavior for forward/eval
-        loss, logits, labels = super().prediction_step(model, inputs, prediction_loss_only, ignore_keys)
-        # Aggregate model._last_logs for eval metrics (e.g., ce_loss, vq_loss)
+        model.eval()
+        with torch.no_grad():
+            loss, outputs = self.compute_loss(model, inputs, return_outputs=True)
+
+        # 记录模型内部日志用于聚合
         logs = getattr(model, "_last_logs", None)
         if logs:
             for k, v in logs.items():
@@ -90,7 +85,18 @@ class LATTrainer(tf.Trainer):
                 except Exception:
                     pass
             self._eval_n += 1
+
+        if prediction_loss_only:
+            return loss, None, None
+
+        # 可选：如果模型有 logits 就拿出来；没有就返回 None
+        logits = None
+        if isinstance(outputs, dict) and "logits" in outputs:
+            logits = outputs["logits"]
+
+        labels = inputs.get("labels", None)
         return loss, logits, labels
+
 
     def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix: str = "eval"):
         # Reset eval aggregators
@@ -224,7 +230,7 @@ def train():
         model_config = Emu3Config.from_pretrained(model_args.model_name_or_path)
 
     # Update selected fields from training args/data args
-    update_configs(model_config, training_args, ["image_area", "max_position_embeddings"]) 
+    update_configs(model_config, training_args, ["image_area", "max_position_embeddings"])
     model_config.ignore_index = getattr(data_args, "ignore_index", -100)
     if training_args.bf16:
         model_config.torch_dtype = torch.bfloat16

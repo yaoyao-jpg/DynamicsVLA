@@ -4610,8 +4610,8 @@ class Emu3LatentActionTokenizer(Emu3PreTrainedModel):
         self.action_dim = int(getattr(config, "action_dim", 3))
         self.pre_action_frames = int(getattr(config, "pre_action_frames", 3))
         self.aux_fut_action_len = int(getattr(config, "aux_fut_action_len", 2))
-        self.loss_action_reg_weight = float(getattr(config, "lat_action_reg_weight", 1.0))
-        self.lat_action_use_state = bool(getattr(config, "lat_action_use_state", True))
+        self.loss_action_reg_weight = float(getattr(config, "lat_action_reg_weight", 0.0))
+        self.lat_action_use_state = bool(getattr(config, "lat_action_use_state", False))
 
         # Heads/components shared by both modes
         # Project pooled z_q to hidden size
