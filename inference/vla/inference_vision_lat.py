@@ -1,199 +1,171 @@
 import os
 import os.path as osp
 import argparse
-from typing import List
+from typing import Optional
 
 import numpy as np
 import torch
 import matplotlib.pyplot as plt
+from skimage.metrics import peak_signal_noise_ratio as psnr
+from skimage.metrics import structural_similarity as ssim
+from tqdm.auto import tqdm
 
-# make local Emu3 importable
+# repo paths
 import sys
+
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-PARENT_DIR = os.path.dirname(os.path.dirname(CURRENT_DIR))  # repo root/train sibling
-sys.path.append(os.path.join(PARENT_DIR, "reference", "Emu3"))
-sys.path.append(PARENT_DIR)  # allow importing train.*
+REPO_ROOT = os.path.dirname(os.path.dirname(CURRENT_DIR))
+sys.path.append(os.path.join(REPO_ROOT, "reference", "Emu3"))
+sys.path.append(REPO_ROOT)
 
 from emu3.mllm import Emu3Tokenizer  # noqa: E402
-from emu3.mllm.modeling_emu3 import Emu3LatentActionTokenizer  # noqa: E402
-from transformers import AutoModel, AutoImageProcessor, GenerationConfig  # for vision decode
-from transformers import LogitsProcessor
-from tqdm.auto import tqdm
-from train.datasets import Emu3Driving_LatentActionTokenizer_Dataset  # noqa: E402
+from emu3.mllm.modeling_emu3 import Emu3LatentActionTokenizer_raw_image_based  # noqa: E402
+from train.datasets import Emu3Driving_LatentActionTokenizer_raw_image_Dataset  # noqa: E402
 from types import SimpleNamespace
 from torch.utils.data import DataLoader
 
+import warnings
+warnings.filterwarnings("ignore")
 
-class VisionIDConstraintLogitsProcessor(LogitsProcessor):
-    def __init__(self, allowed_token_ids):
-        self.allowed_token_ids = allowed_token_ids
-
-    def __call__(self, input_ids, scores):
-        mask = torch.zeros_like(scores, dtype=torch.bool)
-        if scores.ndim == 1:
-            mask[self.allowed_token_ids] = True
-        else:
-            mask[:, self.allowed_token_ids] = True
-        scores[~mask] = -float("inf")
-        return scores
+def denorm_img(img_tensor: torch.Tensor) -> np.ndarray:
+    # img_tensor: [C,H,W], in [-1,1]
+    x = (img_tensor * 0.5 + 0.5).clamp(0.0, 1.0)
+    x = x.detach().cpu().permute(1, 2, 0).numpy()
+    return x
 
 
 @torch.no_grad()
-def infer_one(model: Emu3LatentActionTokenizer,
-              tokenizer: Emu3Tokenizer,
+def infer_one(model: Emu3LatentActionTokenizer_raw_image_based,
               sample: dict,
-              device: torch.device):
-    # Use tokens from dataset
-    img_cur_input_ids = sample["img_cur_input_ids"].unsqueeze(0).to(device)  # [1, L_cur]
-    img_fut_input_ids = sample["img_fut_input_ids"].unsqueeze(0).to(device)  # [1, L_fut]
-    encoder_input_ids = sample["encoder_input_ids"].unsqueeze(0).to(device)
-    encoder_attention_mask = torch.ones_like(encoder_input_ids)
+              device: torch.device,
+              forced_vq_codes: Optional[list] = None):
+    model.eval()
+    # Move inputs
+    img_cur_raw = sample["img_cur_raw"].unsqueeze(0).to(device)   # [1,C,H,W]
+    img_fut_raw = sample["img_fut_raw"].unsqueeze(0).to(device)   # [1,C,H,W]
 
-    # Autoregressive decode of the trailing <t> segment using decoder.generate with inputs_embeds
-    BOV = int(getattr(model, "bov_token_id", 151854))
-    EOV = int(getattr(model, "eov_token_id", 184621))
-    Nq = int(getattr(model, "num_latent_tokens", 32))
+    # 1) Patchify encoder inputs
+    if getattr(model, "use_dino_encoder", False):
+        cur_tokens_enc, H_p, W_p, _ = model._dino_patchify(img_cur_raw)
+        fut_tokens_enc, H2, W2, _ = model._dino_patchify(img_fut_raw)
+    else:
+        cur_tokens_enc, H_p, W_p = model._patchify(img_cur_raw, model.encoder_patch_embed)
+        fut_tokens_enc, H2, W2 = model._patchify(img_fut_raw, model.encoder_patch_embed)
+    assert H_p == H2 and W_p == W2, "Encoder patch grids mismatch"
+    B, L, D = cur_tokens_enc.shape
 
-    # Build decoder prefix embeds: <img_cur><bod><VQ><eod>
-    cur_emb = model.decoder.embed_tokens(img_cur_input_ids)             # [1, CUR, H]
-    # Compute latent VQ codes from encoder path for consistency with training
-    bod_id = int(getattr(model, "bod_token_id"))
-    eod_id = int(getattr(model, "eod_token_id"))
-
-    enc_embeds = model.encoder.embed_tokens(encoder_input_ids)
-    B, S, H = enc_embeds.shape
-    bod_ids = torch.full((B, 1), bod_id, dtype=torch.long, device=device)
-    eod_ids = torch.full((B, 1), eod_id, dtype=torch.long, device=device)
-    bod_emb = model.encoder.embed_tokens(bod_ids)
-    eod_emb = model.encoder.embed_tokens(eod_ids)
+    # 2) Encoder input and transformer (match model's branch)
     queries = model.encoder_queries.unsqueeze(0).expand(B, -1, -1)
-    enc_inputs = torch.cat([enc_embeds, bod_emb, queries, eod_emb], dim=1)
-    add_len = 1 + Nq + 1
-    enc_attn = torch.ones(B, S + add_len, device=device, dtype=torch.long)
-    bod_idx_enc = S
-    eod_idx_enc = bod_idx_enc + 1 + Nq
-    dyn_win_enc = torch.tensor([bod_idx_enc, eod_idx_enc], device=device, dtype=torch.long).view(1, 2).expand(B, -1)
-    enc_out = model.encoder(
-        input_ids=None,
-        attention_mask=enc_attn,
-        inputs_embeds=enc_inputs,
-        dynamic_window=dyn_win_enc,
-        use_cache=False,
-        output_attentions=False,
-        output_hidden_states=False,
-        return_dict=True,
-    )
-    h_enc = enc_out.last_hidden_state
-    h_q = h_enc[:, bod_idx_enc + 1: eod_idx_enc, :]
-    z = model.encoder_proj(h_q)
-    z_q, _, enc_indices, _ = model.vq(z)
-    vq_indices = enc_indices[0].detach().cpu().tolist()
-    lat_emb = model.decoder_proj(z_q)  # [1,Nq,H]
+    enc_in = torch.cat([cur_tokens_enc, fut_tokens_enc, queries], dim=1)  # [B,2L+Q,D]
+    enc_out = model._run_transformer(enc_in, model.encoder_layers)
+    q_start = 2 * L
+    q_end = q_start + model.num_latent_tokens
+    enc_q = enc_out[:, q_start:q_end, :]
 
-    # Decoder prefix embeds (<img_cur><bod><VQ><eod><header_of_img_fut>)
-    bod_emb_dec = model.decoder.embed_tokens(torch.full((1, 1), bod_id, dtype=torch.long, device=device))
-    eod_emb_dec = model.decoder.embed_tokens(torch.full((1, 1), eod_id, dtype=torch.long, device=device))
+    # 3) VQ bottleneck
+    z = model.vq_down_resampler(enc_q)
+    z_q, indices, _ = model.vector_quantizer(z)  # [B,Q,C_vq], [B,Q]
+    z_up = model.vq_up_resampler(z_q)
 
-    # Header prefill from img_fut tokens: slice up to first visual token
-    BOV = int(getattr(model, "bov_token_id", 151854))
-    EOV = int(getattr(model, "eov_token_id", 184621))
-    vis_mask_fut = (img_fut_input_ids >= BOV) & (img_fut_input_ids <= EOV)
-    first_vis_pos = int(torch.nonzero(vis_mask_fut[0], as_tuple=False)[0, 0].item())
-    header_ids = img_fut_input_ids[:, :first_vis_pos]
-    header_emb = model.decoder.embed_tokens(header_ids)
-    prefix_emb = torch.cat([cur_emb, bod_emb_dec, lat_emb, eod_emb_dec, header_emb], dim=1)  # [1, P, H]
+    # 4) Decoder fusion on current frame tokens
+    # Match model: decoder patchify uses raw current image without extra padding
+    img_cur_for_dec = img_cur_raw
+    cur_tokens_dec, Hd_p, Wd_p = model._patchify(img_cur_for_dec, model.decoder_patch_embed)
+    assert Hd_p == H_p and Wd_p == W_p, "Decoder patch grids mismatch"
 
-    # Number of visual tokens equals total visual ids count in img_fut
-    FUT_len = int(vis_mask_fut.sum().item())
-    CUR_len = img_cur_input_ids.size(1)
-    bod_idx_dec = CUR_len
-    eod_idx_dec = bod_idx_dec + 1 + Nq
-    dyn_win_dec = torch.tensor([bod_idx_dec, eod_idx_dec], device=device, dtype=torch.long)
+    pooled = model.decoder_query_pool(z_up.reshape(B, -1))
+    add_feat = pooled.unsqueeze(1).expand(B, L, D)
+    dec_in = cur_tokens_dec + add_feat
 
-    max_new_tokens = FUT_len
-    gen_cfg = GenerationConfig(
-        pad_token_id=tokenizer.pad_token_id,
-        bos_token_id=tokenizer.bos_token_id,
-        eos_token_id=tokenizer.eos_token_id,
-        do_sample=False,
-    )
-    vision_processor = VisionIDConstraintLogitsProcessor(list(range(BOV, EOV + 1)))
-    outputs = model.generate(
-        input_ids=None,
-        inputs_embeds=prefix_emb,
-        max_new_tokens=max_new_tokens,
-        generation_config=gen_cfg,
-        logits_processor=[vision_processor],
-        dynamic_window=dyn_win_dec.view(1, 2),
-        do_sample=False,
-    )
-    gen_ids_total = outputs[0].detach().cpu().tolist()
-    # Take the last H*W tokens as the generated visual tokens
-    gen_ids = gen_ids_total[-max_new_tokens:]
-    codes = (np.array(gen_ids, dtype=np.int64) - BOV).clip(min=0)
-    
-    return codes, vq_indices
+    # 5) Decoder transformer and unpatchify (pred path)
+    dec_out = model._run_transformer(dec_in, model.decoder_layers)
+
+    feat_2d = dec_out.transpose(1, 2).reshape(B, D, H_p, W_p)
+    recons_pad = model.pixel_decoder(feat_2d)
+    recons_pred = recons_pad[..., :img_fut_raw.shape[-2], :img_fut_raw.shape[-1]].contiguous()
+
+    # Optionally decode with forced VQ codes
+    recons_forced = None
+    if forced_vq_codes is not None:
+        codes = torch.tensor(forced_vq_codes, dtype=torch.long, device=device)
+        if codes.ndim == 1:
+            codes = codes.view(1, -1)
+        Q = model.num_latent_tokens
+        if codes.shape[1] != Q:
+            raise ValueError(f"--force_vq_codes length {codes.shape[1]} != num_latent_tokens {Q}")
+        z_forced = model.vector_quantizer.get_codebook_entry(codes)      # [1,Q,C_vq]
+        z_up_forced = model.vq_up_resampler(z_forced)                    # [1,Q,D]
+        pooled_f = model.decoder_query_pool(z_up_forced.reshape(B, -1))  # [B,D]
+        add_feat_f = pooled_f.unsqueeze(1).expand(B, L, D)
+        dec_in_f = cur_tokens_dec + add_feat_f
+        dec_seq_f = dec_in_f
+        dec_out_f = model._run_transformer(dec_seq_f, model.decoder_layers)
+        feat_2d_f = dec_out_f.transpose(1, 2).reshape(B, D, H_p, W_p)
+        recons_pad_f = model.pixel_decoder(feat_2d_f)
+        recons_forced = recons_pad_f[..., :img_fut_raw.shape[-2], :img_fut_raw.shape[-1]].contiguous()
+
+    return recons_pred.squeeze(0), indices.squeeze(0), (None if recons_forced is None else recons_forced.squeeze(0))
 
 
-def decode_grid_to_pil(vision_tokenizer_path: str, grid_codes: np.ndarray, device: torch.device):
-    # grid_codes: [H, W], int
-    vae = AutoModel.from_pretrained(vision_tokenizer_path, trust_remote_code=True).eval().to(device)
-    proc = AutoImageProcessor.from_pretrained(vision_tokenizer_path, trust_remote_code=True)
-    codes = torch.from_numpy(grid_codes).to(device).long().unsqueeze(0).unsqueeze(0)  # [1,1,H,W]
-    with torch.no_grad():
-        recon = vae.decode(codes)
-    recon = recon.view(-1, *recon.shape[2:])
-    pil = proc.postprocess(recon)["pixel_values"][0]
-    return pil
+def visualize(o_t: np.ndarray, o_t1_gt: np.ndarray, o_t1_pred: np.ndarray,
+              o_t1_forced: Optional[np.ndarray], pred_codes: list,
+              forced_codes: Optional[list], save_path: str):
+    # If no forced codes, keep the original layout:
+    # TL=O_t, TR=O_{t+1}(GT), BL=O_t, BR=O_{t+1}(Inference)
+    # If forced codes provided, use new layout:
+    # TL=O_t, BL=O_{t+1}(GT), TR=O_{t+1}(Inference), BR=O_{t+1}(Forced VQ)
+    fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+    fig.subplots_adjust(left=0.02, right=0.98, top=0.98, bottom=0.10, wspace=0.03, hspace=0.08)
 
+    if o_t1_forced is None:
+        # Original layout
+        axes[0, 0].imshow(o_t)
+        axes[0, 0].set_title("O_t", pad=2)
+        axes[0, 0].axis('off')
 
-def make_vis(gt_cur_img, gt_fut_img, recon_fut_img, vq_indices: List[int], save_path: str):
-    plt.figure(figsize=(12, 6))
-    # top row images
-    for i, im in enumerate([gt_cur_img, gt_fut_img, recon_fut_img], start=1):
-        plt.subplot(1, 3, i)
-        plt.imshow(im)
-        title = ["GT o_t", "GT o_t+1", "Reconstructed o_t+1"][i-1]
-        plt.title(title)
-        plt.axis("off")
-    # bottom caption with N integers
-    caption = "Latent VQ codes (N={}): {}".format(len(vq_indices), " ".join(str(int(x)) for x in vq_indices))
-    plt.figtext(0.5, 0.02, caption, ha='center', fontsize=10)
+        axes[0, 1].imshow(o_t1_gt)
+        axes[0, 1].set_title("O_{t+1} (GT)", pad=2)
+        axes[0, 1].axis('off')
+
+        axes[1, 0].imshow(o_t)
+        axes[1, 0].set_title("O_t", pad=2)
+        axes[1, 0].axis('off')
+
+        axes[1, 1].imshow(o_t1_pred)
+        axes[1, 1].set_title("O_{t+1} (Inference)", pad=2)
+        axes[1, 1].axis('off')
+    else:
+        # New layout with forced VQ comparison
+        axes[0, 0].imshow(o_t)
+        axes[0, 0].set_title("O_t", pad=2)
+        axes[0, 0].axis('off')
+
+        axes[1, 0].imshow(o_t1_gt)
+        axes[1, 0].set_title("O_{t+1} (GT)", pad=2)
+        axes[1, 0].axis('off')
+
+        axes[0, 1].imshow(o_t1_pred)
+        axes[0, 1].set_title("O_{t+1} (Inference)", pad=2)
+        axes[0, 1].axis('off')
+
+        axes[1, 1].imshow(o_t1_forced)
+        axes[1, 1].set_title("O_{t+1} (Forced VQ)", pad=2)
+        axes[1, 1].axis('off')
+
+    # Show VQ codes at the bottom (compact bottom margin)
+    pred_str = ", ".join(str(int(c)) for c in pred_codes)
+    if forced_codes is not None:
+        forced_str = ", ".join(str(int(c)) for c in forced_codes)
+        footer = f"Pred VQ: [{pred_str}]  |  Forced VQ: [{forced_str}]"
+    else:
+        footer = f"VQ Codes: [{pred_str}]"
+    fig.text(0.5, 0.04, footer, ha='center', va='bottom', fontsize=11)
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    plt.tight_layout(rect=(0, 0.05, 1, 1))
-    plt.savefig(save_path)
-    plt.close()
+    plt.savefig(save_path, bbox_inches='tight', pad_inches=0.05)
+    plt.close(fig)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="LAT inference: given V_{t}, V_{t+1} → infer VQ; decode to O_t.")
-    parser.add_argument("--emu_hub", type=str, required=True, help="Path to trained LAT checkpoint (dir)")
-    parser.add_argument("--test_data_pkl", type=str, required=True, help="Path to dataset pickle")
-    parser.add_argument("--output_dir", type=str, required=True, help="Directory to save visualization")
-    parser.add_argument("--vision_tokenizer_path", type=str, default="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/pretrained_models/Emu3-VisionTokenizer")
-    parser.add_argument("--cur_idx", type=int, default=3)
-    # Iterate all samples; no single index by default
-    args = parser.parse_args()
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    # Load tokenizer and model
-    tok = Emu3Tokenizer.from_pretrained(
-        "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node",
-        model_max_length=1500,
-        padding_side="right",
-        use_fast=False,
-    )
-    model, info = Emu3LatentActionTokenizer.from_pretrained(args.emu_hub,
-                                                      pretrain_vlm_path = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node",
-                                                      torch_dtype=torch.bfloat16,
-                                                      output_loading_info=True,)
-    print("[VQ] Missing keys:", info.get("missing_keys"))
-    print("[VQ] Unexpected keys:", info.get("unexpected_keys"))
-    print("[VQ] Mismatched sizes:", info.get("mismatched_keys"))
-    model.eval().to(device)
-
-    # Build dataset/dataloader (reuse train pipeline)
+def build_dataset(args, tokenizer: Emu3Tokenizer):
     data_args = SimpleNamespace(
         data_path=args.test_data_pkl,
         random_frame_sampling=True,
@@ -222,41 +194,119 @@ def main():
         codebook_size=32768,
         ignore_index=-100,
     )
-    dataset = Emu3Driving_LatentActionTokenizer_Dataset(data_args, tokenizer=tok)
+    ds = Emu3Driving_LatentActionTokenizer_raw_image_Dataset(data_args, tokenizer=tokenizer)
+    return ds
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model_dir", type=str, required=True, help="Path to the trained model directory")
+    parser.add_argument("--test_data_pkl", type=str, required=True, help="Pickle file for test dataset")
+    parser.add_argument("--output_dir", type=str, required=True, help="Output directory for visualizations")
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--cur_idx", type=int, default=3)
+    parser.add_argument("--split_by_direction", action="store_true", help="Save into left/straight/right subfolders")
+    parser.add_argument("--thresh", type=float, default=0.3, help="Threshold for left/right split on y_13")
+    parser.add_argument("--stop_thresh", type=float, default=0.05, help="Threshold for stop split on x_13")
+    parser.add_argument("--force_vq_codes", type=str, default=None, help="Comma-separated list of VQ indices (length == num_latent_tokens) to force in decoding")
+    parser.add_argument("--test_performance", action="store_true", help="If set, compute PSNR/SSIM over dataset instead of saving images")
+    args = parser.parse_args()
+
+    device = torch.device(args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu")
+
+    # Load tokenizer (just to satisfy dataset constructor)
+    tok = Emu3Tokenizer.from_pretrained(args.model_dir, use_fast=False)
+
+    # Load model
+    model = Emu3LatentActionTokenizer_raw_image_based.from_pretrained(args.model_dir)
+    model.to(device).eval()
+
+    # Dataset/loader
+    dataset = build_dataset(args, tok)
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
-    os.makedirs(args.output_dir, exist_ok=True)
-    total = len(dataset)
-    BOV_conf = int(getattr(model, "bov_token_id", 151854))
-    EOV_conf = int(getattr(model, "eov_token_id", 184621))
-    EOL_ID = 151846
-    for idx, batch in enumerate(tqdm(loader, total=total, desc="Infer LAT", unit="img"), start=1):
-        # flatten batch dim
-        sample = {k: v[0] if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
 
-        # Infer VQ codes
-        codes_pred, vq_indices = infer_one(model, tok, sample, device)
+    if args.test_performance:
+        # Mutually exclusive: cannot specify forced VQ codes when testing performance
+        assert not (args.force_vq_codes and len(args.force_vq_codes.strip()) > 0), "--force_vq_codes and --test_performance cannot be used together."
 
-        # Rebuild GT grids from token ids
-        ids_cur = sample["img_cur_input_ids"].cpu().numpy()
-        ids_fut = sample["img_fut_input_ids"].cpu().numpy()
-        vis_cur = ids_cur[(ids_cur >= BOV_conf) & (ids_cur <= EOV_conf)] - BOV_conf
-        vis_fut = ids_fut[(ids_fut >= BOV_conf) & (ids_fut <= EOV_conf)] - BOV_conf
-        H_cur = H_fut = 18
-        W_cur = int(vis_cur.shape[0] // H_cur)
-        W_fut = int(vis_fut.shape[0] // H_fut)
-        grid_cur = vis_cur.reshape(H_cur, W_cur)
-        grid_fut = vis_fut.reshape(H_fut, W_fut)
-        codes_grid = codes_pred.reshape(H_fut, W_fut)
+        # Evaluate PSNR/SSIM over the dataset (with progress bar)
+        total = len(dataset)
+        psnr_sum = 0.0
+        ssim_sum = 0.0
+        n = 0
 
-        # Decode to PIL
-        gt_cur_img = decode_grid_to_pil(args.vision_tokenizer_path, grid_cur, device)
-        gt_fut_img = decode_grid_to_pil(args.vision_tokenizer_path, grid_fut, device)
-        recon_fut_img = decode_grid_to_pil(args.vision_tokenizer_path, codes_grid, device)
+        forced_codes = None  # disabled in performance mode
 
-        # Save visualization as {idx}.jpg
-        save_path = osp.join(args.output_dir, f"{idx}.jpg")
-        make_vis(gt_cur_img, gt_fut_img, recon_fut_img, vq_indices, save_path)
-        print(f"[{idx}/{total}] Saved visualization to {save_path}")
+        for i, batch in enumerate(tqdm(loader, total=total, desc="Eval", unit="img")):
+            sample = {k: (v[0] if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+
+            recons, indices, _ = infer_one(model, sample, device, forced_codes)
+
+            # Denorm
+            o_t1_gt = denorm_img(sample["img_fut_raw"])  # [H,W,3]
+            o_t1_pred = denorm_img(recons)
+
+            # Metrics
+            psnr_pred = psnr(o_t1_gt, o_t1_pred, data_range=1.0)
+            ssim_pred = ssim(o_t1_gt, o_t1_pred, data_range=1.0, channel_axis=2)
+            psnr_sum += float(psnr_pred)
+            ssim_sum += float(ssim_pred)
+            n += 1
+
+        print("=== Performance (PSNR/SSIM) ===")
+        print(f"Samples: {n}")
+        print(f"Avg PSNR(pred) = {psnr_sum / max(1,n):.3f}, Avg SSIM(pred) = {ssim_sum / max(1,n):.4f}")
+
+    else:
+        os.makedirs(args.output_dir, exist_ok=True)
+        total = len(dataset)
+        for i, batch in enumerate(tqdm(loader, total=total, desc="Save", unit="img")):
+            # Remove batch dim for dict entries
+            sample = {k: (v[0] if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+
+            forced_codes = None
+            if args.force_vq_codes is not None and len(args.force_vq_codes.strip()) > 0:
+                forced_codes = [int(x) for x in args.force_vq_codes.split(',') if x.strip() != '']
+
+            recons, indices, recons_forced = infer_one(model, sample, device, forced_codes)
+            vq_codes = indices.detach().cpu().tolist()
+
+            # Denorm images
+            o_t = denorm_img(sample["img_cur_raw"])  # [H,W,3]
+            o_t1_gt = denorm_img(sample["img_fut_raw"])  # [H,W,3]
+            o_t1_pred = denorm_img(recons)
+
+            # Direction-based split using future actions (optional)
+            if args.split_by_direction:
+                fut_action = sample.get("fut_action")
+                subdir = None
+                if isinstance(fut_action, torch.Tensor):
+                    fa = fut_action.detach().cpu().numpy()
+                    _Q01 = np.array([-0.01789146974507183, -0.19088272509455573, -0.1892357842470911], dtype=np.float64)
+                    _Q99 = np.array([6.199554522088146, 0.24262804072441968, 0.1804889553518122], dtype=np.float64)
+                    rel = 0.5 * (fa + 1.0) * (_Q99 - _Q01) + _Q01
+                    x = y = yaw = 0.0
+                    for dx, dy, dyaw in rel:
+                        c, s = np.cos(yaw), np.sin(yaw)
+                        x += c * dx - s * dy
+                        y += s * dx + c * dy
+                        yaw += dyaw
+                    y_13 = y; x_13 = x
+                    if y_13 > args.thresh:
+                        subdir = "left"
+                    elif y_13 < -args.thresh:
+                        subdir = "right"
+                    else:
+                        subdir = "straight" if x_13 > args.stop_thresh else "stop"
+                out_dir = osp.join(args.output_dir, subdir if subdir is not None else "unknown")
+                os.makedirs(out_dir, exist_ok=True)
+                save_path = osp.join(out_dir, f"{i+1:05d}.jpg")
+            else:
+                save_path = osp.join(args.output_dir, f"{i+1:05d}.jpg")
+
+            o_t1_forced = denorm_img(recons_forced) if recons_forced is not None else None
+            visualize(o_t, o_t1_gt, o_t1_pred, o_t1_forced, vq_codes, forced_codes, save_path)
+            print(f"[{i+1}] Saved to {save_path}")
 
 
 if __name__ == "__main__":

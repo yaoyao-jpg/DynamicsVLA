@@ -12,6 +12,7 @@ from typing import List, Union
 from torch.utils.data import Dataset
 from PIL import Image
 import sys
+import copy
 
 sys.path.append("/share/project/yuqi.wang/OmniSim")
 from models.tokenizer.action_tokenizer import ActionTokenizer
@@ -374,8 +375,7 @@ class Emu3SFTDataset(Dataset):
         action_sample = self.wrap_action_sequence(action_ids)
         action_mask = torch.ones_like(action_sample, dtype=torch.long)
 
-        for key, value in zip(["input_ids", "attention_mask", "labels"],
-                              [action_sample, action_mask, action_sample.clone()]):
+        for key, value in zip(["input_ids", "attention_mask", "labels"], [action_sample, action_mask, action_sample.clone()]):
             sample[key] = torch.cat([sample[key], value], dim=-1)
 
         return sample
@@ -1345,7 +1345,7 @@ class Emu3DrivingVAVA_AR_Dataset(Emu3DrivingVAVADataset):
         return out
 
 
-class Emu3Driving_LatentActionTokenizer_Dataset(Emu3SFTDataset):
+class Emu3Driving_LatentActionTokenizer_EMU3_tokenized_Dataset(Emu3SFTDataset):
     """
     Dataset for training a Latent Action VQ-VAE tokenizer on driving data.
     - Uses scene["image"] as img_t and scene["pre_1s_image"] as img_{t+1} (per user spec)
@@ -1465,3 +1465,347 @@ class Emu3Driving_LatentActionTokenizer_Dataset(Emu3SFTDataset):
             "pre_action": torch.tensor(np.array(pre_action), dtype=torch.float),
             "cmd": self.prompt2vec[prompt],
         }
+
+
+class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
+    """
+    Dataset for training a Latent Action VQ-VAE tokenizer on driving data.
+    - Uses scene["image"] as img_t and scene["pre_1s_image"] as img_{t+1} (per user spec)
+    - Wraps both with the standard format_video_prompt
+    - Concatenates pre_1s (with BOS) then current (no BOS) to match Emu3DrivingVAVADataset formatting
+    - No text and no action are used/returned
+    """
+
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
+        super().__init__(args, tokenizer=tokenizer)
+        # Follow driving datasets' convention for deterministic frame selection
+        self.cur_idx = args.cur_frame_idx if hasattr(args, "cur_frame_idx") else 3
+        self.rng = random.Random(args.seed if hasattr(args, 'seed') else 42)
+        # 生成 {str: one-hot tensor} 映射
+        self.text_name_list = [
+            "go left",
+            "go straight",
+            "go right",
+            "unknown",
+        ]
+        self.prompt2vec = {
+            name: F.one_hot(torch.tensor(i), num_classes=len(self.text_name_list)).float()
+            for i, name in enumerate(self.text_name_list)
+        }
+        self.is_train = True  # 默认训练态
+        self.random_pair_sampling = True
+        self.indices = np.arange(len(self.data))  # 视图索引
+
+        self._Q01 = np.array([-0.01789146974507183, -0.19088272509455573, -0.1892357842470911], dtype=np.float64)
+        self._Q99 = np.array([6.199554522088146, 0.24262804072441968, 0.1804889553518122], dtype=np.float64)
+
+    def train_test_split(self, test_size=0.01, seed=42):
+        total_size = len(self.data)
+        all_indices = np.arange(total_size)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(all_indices)
+
+        split = int(total_size * (1 - test_size))
+        train_indices = all_indices[:split]
+        val_indices = all_indices[split:]
+
+        # 做两个浅拷贝，分别设置视图与标记
+        train_set = copy.copy(self)
+        val_set = copy.copy(self)
+
+        train_set.indices = train_indices
+        val_set.indices = val_indices
+
+        train_set.is_train = True
+        val_set.is_train = False
+
+        # 你如果想让训练集随机采样、验证集固定帧，可在这里切换开关
+        train_set.random_pair_sampling = True
+        val_set.random_pair_sampling = False
+
+        return {"train": train_set, "test": val_set}
+    
+    def _npy_to_raw_image_path(self, npy_path: str) -> str:
+        scene = os.path.basename(os.path.dirname(npy_path))
+        stem = os.path.splitext(os.path.basename(npy_path))[0]
+        base = "/mnt/vdb1/weisong.liu/data/nuplan/images"
+        return os.path.join(base, scene, "CAM_F0", f"{stem}.jpg")
+
+    def load_raw_image_tensor(self, npy_path: str) -> torch.Tensor:
+        img_file = self._npy_to_raw_image_path(npy_path)
+        img = Image.open(img_file).convert("RGB")
+        # Resize: width=256, height=144
+        img = img.resize((256, 144))
+        arr = np.asarray(img, dtype=np.uint8)
+        ten = torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0 # 值域[0,1], shape: (3, 144, 256)
+        ten = (ten - 0.5) / 0.5  # 值域[-1,1]
+        return ten
+
+    def convert_relative_action_to_global_action(self, fut_action: np.ndarray) -> np.ndarray:
+        # Denormalize : (N,3) -> (dx, dy, dyaw)
+        rel = 0.5 * (fut_action + 1.0) * (self._Q99 - self._Q01) + self._Q01
+        x = y = yaw = 0.0
+        for dx, dy, dyaw in rel:
+            c, s = np.cos(yaw), np.sin(yaw)
+            x += c * dx - s * dy
+            y += s * dx + c * dy
+            yaw += dyaw
+        return np.array([x, y, yaw])
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, index: int):
+        real_index = self.indices[index]   # 用视图索引映射到原始 data
+        scene = self.data[real_index]
+
+        if self.random_pair_sampling:
+            # 随机选择0 - 9 之间的数
+            cur_idx = self.rng.randint(0, 9)
+        else:
+            cur_idx = 3
+
+        # Current and next
+        image_tokens_path = scene["image"]
+
+        # 动作（连续）
+        prompt = scene["text"][cur_idx] # O_{t} prompt
+        fut_action = scene["action"][cur_idx:cur_idx+2]
+        pre_action = scene["pre_1s_action"][0:3]
+
+        # abs_action
+        abs_fut_action = self.convert_relative_action_to_global_action(np.array(fut_action))
+
+        img_cur_raw = self.load_raw_image_tensor(image_tokens_path[cur_idx])
+        img_fut_raw = self.load_raw_image_tensor(image_tokens_path[cur_idx + 2])
+
+        return {
+            "input_ids": torch.tensor([0]),
+            "img_cur_raw": img_cur_raw,
+            "img_fut_raw": img_fut_raw,
+            # 连续动作与状态
+            "fut_action": torch.tensor(np.array(fut_action)),
+            "abs_fut_action": torch.tensor(np.array(abs_fut_action)),
+            "pre_action": torch.tensor(np.array(pre_action)),
+            "cmd": self.prompt2vec[prompt],
+        }
+
+class Emu3DrivingVAVA_AR_Dataset_raw_image(Emu3DrivingVAVADataset):
+    """
+    专用于 Emu3AutoRegressive 训练/推理的数据集：
+    - 产出完整的 VLM 输入序列：vlm_input_ids / vlm_attention_mask（包含两段 <boa>...<eoa>）。
+    - 从完整序列尾部截取第二段 <boa>...<eoa> 作为 AR 的 action_input_ids 与 labels。
+    - 同时提供 pre_action（连续）、cmd（one-hot）以供模型构造 <state> token。
+    注意：不再把完整序列作为 labels 回传；labels 专用于 AR 的 token 监督。
+    """
+    def _npy_to_raw_image_path(self, npy_path: str) -> str:
+        scene = os.path.basename(os.path.dirname(npy_path))
+        stem = os.path.splitext(os.path.basename(npy_path))[0]
+        base = "/mnt/vdb1/weisong.liu/data/nuplan/images"
+        return os.path.join(base, scene, "CAM_F0", f"{stem}.jpg")
+
+    def load_raw_image_tensor(self, npy_path: str) -> torch.Tensor:
+        img_file = self._npy_to_raw_image_path(npy_path)
+        img = Image.open(img_file).convert("RGB")
+        # Resize: width=256, height=144
+        img = img.resize((256, 144))
+        arr = np.asarray(img, dtype=np.uint8)
+        ten = torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0 # 值域[0,1], shape: (3, 144, 256)
+        ten = (ten - 0.5) / 0.5  # 值域[-1,1]
+        return ten
+
+    def frames_to_tensor(self, img_list, T, action_prompt):
+        selected_frames = []
+        image_path = img_list[self.cur_idx]
+        selected_frames.append(np.load(image_path).reshape(1, 18, 32))
+
+        tensor_frames = [torch.from_numpy(frame) for frame in selected_frames]
+        img_tensor = torch.stack(tensor_frames, dim=1)
+
+        selected_actions = np.array(action_prompt[self.cur_idx:self.cur_idx + T])
+        return img_tensor.squeeze(0), selected_actions
+
+    def __getitem__(self, index: int):
+        scene = self.data[index]
+        assert self.cur_idx == 3, f"self.cur_idx!=3, but is {self.cur_idx}!"
+
+        # 如果scene有token这个key，Token转为16进制tensor
+        token = scene.get("token", None)
+        if token is not None:
+            b = bytes.fromhex(token)  # 8 bytes
+            token = torch.tensor(list(b), dtype=torch.uint8)  # shape: [8]
+        else:
+            # token置为全0 tensor
+            token = torch.zeros(8, dtype=torch.uint8)
+
+        # 当前与前一秒提示与图像序列
+        prompt = scene["text"][self.cur_idx]
+        image_tokens_path = scene["image"]
+
+        pre_prompt = scene["pre_1s_text"][self.cur_idx]
+        pre_image_tokens_path = scene["pre_1s_image"]
+
+        img_cur_raw = self.load_raw_image_tensor(image_tokens_path[self.cur_idx])
+        img_fut_raw = self.load_raw_image_tensor(image_tokens_path[self.cur_idx + 2])
+
+        # 采样帧数
+        frames_num = self.action_frames if len(image_tokens_path) >= self.action_frames else len(image_tokens_path)
+
+        # 动作（连续）
+        action = scene["action"]
+        pre_action = scene["pre_1s_action"]
+
+        # 图像与动作采样（当前与前一秒）
+        image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, T = 8, action_prompt=action)
+        pre_image_tokens, pre_action_tokens = self.frames_to_tensor(pre_image_tokens_path, T = 2, action_prompt=pre_action)
+        pre_action_tokens = np.array(pre_action_tokens)
+
+        # 离散动作 ids（fast）
+        if self.actions_format != "fast":
+            raise ValueError(f"Invalid actions_format for AR dataset: {self.actions_format}")
+
+        if isinstance(action_tokens, list):
+            tensor_list = [torch.tensor(item).unsqueeze(0) for item in action_tokens]
+            action_tokens = torch.cat(tensor_list, dim=0)
+        if isinstance(pre_action_tokens, list):
+            pre_tensor_list = [torch.tensor(item).unsqueeze(0) for item in pre_action_tokens]
+            pre_action_tokens = torch.cat(pre_tensor_list, dim=0)
+
+        # FAST token转为EMU3中的词表
+        self.last_vocab_idx = self.tokenizer.pad_token_id - 1
+        action_ids = self.action_tokenizer(action_tokens)[0]
+        action_ids = [self.last_vocab_idx - a_id for a_id in action_ids]
+        pre_action_ids = self.action_tokenizer(pre_action_tokens)[0]
+        pre_action_ids = [self.last_vocab_idx - pre_a_id for pre_a_id in pre_action_ids]
+
+        # 文本+图像 prompt
+        image_prompt = self.format_video_prompt(image_tokens)
+        input_text = prompt + image_prompt  # 当前不加 bos
+
+        pre_image_prompt = self.format_video_prompt(pre_image_tokens)
+        pre_input_text = self.tokenizer.bos_token + pre_prompt + pre_image_prompt
+
+        # tokenizer 编码
+        sample = self.tokenizer(input_text, padding=False, return_token_type_ids=False, return_tensors="pt")
+        for k, v in sample.items():
+            sample[k] = v.squeeze(0)
+
+        # 初始化 labels 为 ignore_index，便于后续追加 action 时对齐长度
+        sample["labels"] = torch.full_like(sample["input_ids"], fill_value=self.args.ignore_index)
+
+        pre_sample = self.tokenizer(pre_input_text, padding=False, return_token_type_ids=False, return_tensors="pt")
+        for k, v in pre_sample.items():
+            pre_sample[k] = v.squeeze(0)
+        # 初始化 labels 为 ignore_index，便于后续追加 action 时对齐长度
+        pre_sample["labels"] = torch.full_like(pre_sample["input_ids"], fill_value=self.args.ignore_index)
+
+        # 拼接 previous actions
+        if self.use_previous_actions:
+            previous_actions = np.array(action[0:self.cur_idx]) # [0,1,2]
+            previous_action_ids = self.action_tokenizer(previous_actions)[0]
+            previous_action_ids = [self.last_vocab_idx - id for id in previous_action_ids]
+            prev_action_tensor = torch.tensor(previous_action_ids, dtype=torch.long)
+            prev_mask = torch.ones_like(prev_action_tensor, dtype=torch.long)
+            prev_label = torch.full_like(prev_action_tensor, fill_value=self.args.ignore_index, dtype=torch.long)
+
+            for key, value in zip(["input_ids", "attention_mask", "labels"], [prev_action_tensor, prev_mask, prev_label]):
+                sample[key] = torch.cat([sample[key], value], dim=-1)
+
+            pre_previous_actions = np.array(pre_action[0:self.cur_idx]) # [-2,-1,0]
+            pre_previous_action_ids = self.action_tokenizer(pre_previous_actions)[0]
+            pre_previous_action_ids = [self.last_vocab_idx - id for id in pre_previous_action_ids]
+            pre_prev_action_tensor = torch.tensor(pre_previous_action_ids, dtype=torch.long)
+            pre_prev_mask = torch.ones_like(pre_prev_action_tensor, dtype=torch.long)
+            pre_prev_label = torch.full_like(pre_prev_action_tensor, fill_value=self.args.ignore_index, dtype=torch.long)
+            for key, value in zip(["input_ids", "attention_mask", "labels"], [pre_prev_action_tensor, pre_prev_mask, pre_prev_label]):
+                pre_sample[key] = torch.cat([pre_sample[key], value], dim=-1)
+
+        # 追加 <boa>action<eoa>
+        sample = self.append_action_to_sample(sample, action_ids)
+        pre_sample = self.append_action_to_sample(pre_sample, pre_action_ids)
+
+        # 完整序列：先前一秒，再当前
+        full = {}
+        for k in sample.keys():
+            full[k] = torch.cat([pre_sample[k], sample[k]], dim=-1)
+
+        # 对完整序列做 max_length padding（只用于 VLM 通道）
+        full = self.tokenizer.pad(full, padding="max_length", return_tensors="pt")
+        full = {k: v.squeeze(0) for k, v in full.items()}
+
+        # 从尾部截取第二段 <boa>...<eoa> 作为 AR 输入/label
+        boa_token_id = self.tokenizer.encode(self.tokenizer.boa_token)[0]
+        eoa_token_id = self.tokenizer.encode(self.tokenizer.eoa_token)[0]
+        vlm_ids_no_pad = full["input_ids"][full["attention_mask"].bool()]
+
+        boa_positions = (vlm_ids_no_pad == boa_token_id).nonzero(as_tuple=False).flatten()
+        eoa_positions = (vlm_ids_no_pad == eoa_token_id).nonzero(as_tuple=False).flatten()
+        assert boa_positions.numel() == 2 and eoa_positions.numel() == 2, f"Found {boa_positions.numel()} <boa> and {eoa_positions.numel()} <eoa>."
+        boa_idx = boa_positions[-1].item()
+        eoa_idx = eoa_positions[-1].item()
+
+        action_ids_tensor = vlm_ids_no_pad[boa_idx:eoa_idx + 1]
+
+        # 构造 VLM 监督标签：
+        # - vision token：参与监督（非视觉文本被 -100 掩蔽）
+        # - 追加的当前 action token（最后一段 <boa>...<eoa>）：参与监督
+        # - 之前动作与 PAD：被 -100 掩蔽
+        vlm_input_ids_full = full["input_ids"].clone()
+        vlm_attn_mask_full = full["attention_mask"]
+
+        # 基于 attention_mask 屏蔽 PAD
+        vlm_labels_full = vlm_input_ids_full.clone()
+        vlm_labels_full[vlm_attn_mask_full == 0] = self.args.ignore_index
+
+        # 视觉 token 区间 [bov, eov]
+        vision_mask_full = (vlm_input_ids_full >= self.bov) & (vlm_input_ids_full <= self.eov)
+
+        # 计算最后一段 <boa>...<eoa> 的位置（映射回 padding 后的 index）
+        nonpad_positions = torch.nonzero(vlm_attn_mask_full, as_tuple=False).flatten()
+        action_pos_full = nonpad_positions[boa_idx:eoa_idx + 1]
+        action_mask_full = torch.zeros_like(vlm_attn_mask_full, dtype=torch.bool)
+        action_mask_full[action_pos_full] = True
+
+        # 仅保留 vision 或 最后一段 action 的标签，其余置为 -100
+        keep_mask_full = vision_mask_full | action_mask_full
+        vlm_labels_full = torch.where(
+            keep_mask_full,
+            vlm_labels_full,
+            torch.full_like(vlm_labels_full, self.args.ignore_index)
+        )
+
+        # 固定长度 padding 到 15; 超长截断并确保以 <eoa> 结尾
+        MAX_AR_LEN = 15
+        pad_id = self.tokenizer.pad_token_id
+        if action_ids_tensor.shape[0] >= MAX_AR_LEN:
+            raise ValueError(f"AR input length {action_ids_tensor.shape[0]} exceeds {MAX_AR_LEN}")
+        else:
+            pad_len = MAX_AR_LEN - action_ids_tensor.shape[0]
+            action_fixed = torch.cat([
+                action_ids_tensor,
+                torch.full((pad_len,), pad_id, dtype=action_ids_tensor.dtype)
+            ], dim=0)
+            labels_fixed = torch.cat([
+                action_ids_tensor,
+                torch.full((pad_len,), self.args.ignore_index, dtype=torch.long)
+            ], dim=0)
+
+        # 输出字典（仅保留必要字段）
+        out = {
+            "input_ids": action_fixed,
+            "vlm_input_ids": full["input_ids"],
+            "vlm_attention_mask": full["attention_mask"],
+            "vlm_labels": vlm_labels_full,
+            "action_input_ids": action_fixed,   # 固定 15 长度
+            "labels": labels_fixed,             # pad 区域使用 ignore_index
+            # 连续动作与状态
+            "action": torch.tensor(action_tokens, dtype=torch.float),
+            "pre_action": torch.tensor(np.array(action[0:self.cur_idx]), dtype=torch.float),
+            "cmd": self.prompt2vec[prompt],
+            "token": token,
+            # raw images
+            "img_cur_raw": img_cur_raw,
+            "img_fut_raw": img_fut_raw,
+        }
+
+        return out

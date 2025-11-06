@@ -40,8 +40,8 @@ else:
         "Emu3Pi0",
         "Emu3QFormer",
         "Emu3AutoRegressive",
-        "Emu3CA",
-        "Emu3LatentActionTokenizer",
+        "Emu3LatentActionTokenizer_EMU3_token_based",
+        "Emu3LatentActionTokenizer_raw_image_based"
     ]
 
 if TYPE_CHECKING:
@@ -63,8 +63,8 @@ if TYPE_CHECKING:
             Emu3Pi0,
             Emu3QFormer,
             Emu3AutoRegressive,
-            Emu3CA,
-            Emu3LatentActionTokenizer,
+            Emu3LatentActionTokenizer_EMU3_token_based,
+            Emu3LatentActionTokenizer_raw_image_based
         )
 
 else:

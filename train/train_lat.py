@@ -20,8 +20,8 @@ parent_dir = os.path.dirname(current_dir)
 sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 
 from emu3.mllm import Emu3Tokenizer  # noqa: E402
-from emu3.mllm import Emu3Config, Emu3LatentActionTokenizer
-from datasets import Emu3Driving_LatentActionTokenizer_Dataset  # noqa: E402
+from emu3.mllm import Emu3Config, Emu3LatentActionTokenizer_raw_image_based
+from datasets import Emu3Driving_LatentActionTokenizer_raw_image_Dataset  # noqa: E402
 
 
 class LATTrainer(tf.Trainer):
@@ -52,8 +52,8 @@ class LATTrainer(tf.Trainer):
 
     def training_step(self, model, inputs):
         loss = super().training_step(model, inputs)
-
-        logs = getattr(model, "_last_logs", None)
+        m = getattr(model, "module", model)  # 兼容 DDP/AMP/FS
+        logs = getattr(m, "_last_logs", None)
         if logs:
             for k, v in logs.items():
                 try:
@@ -152,6 +152,7 @@ class DataArguments:
     cur_frame_idx: int = field(default=3)
     action_dim: int = field(default=3)  # Action dimension for Pi0 model
     pre_action_frames: int = field(default=3)
+    is_train: bool = field(default=True)
 
 
 @dataclass
@@ -172,23 +173,15 @@ class TrainingArguments(tf.TrainingArguments):
 
 
 def get_dataset(data_args: DataArguments, tokenizer: Emu3Tokenizer):
-    if not data_args.driving:
-        raise NotImplementedError("Only driving dataset is supported for latent action tokenizer training.")
-    return Emu3Driving_LatentActionTokenizer_Dataset(data_args, tokenizer=tokenizer)
+    return Emu3Driving_LatentActionTokenizer_raw_image_Dataset(data_args, tokenizer=tokenizer)
 
 
-def get_dataset_split(full_dataset, test_size: float = 0.05, seed: int = 42) -> Tuple[Subset, Subset]:
+def get_dataset_split(full_dataset, test_size: float = 0.01, seed: int = 42) -> Tuple[Subset, Subset]:
     if hasattr(full_dataset, "train_test_split"):
         split = full_dataset.train_test_split(test_size=test_size, seed=seed)
         return split["train"], split["test"]
-
-    # Generic split if dataset has no built-in splitter
-    size = len(full_dataset)
-    indices = torch.randperm(size, generator=torch.Generator().manual_seed(seed))
-    split_idx = int(size * (1 - test_size))
-    train_indices = indices[:split_idx]
-    val_indices = indices[split_idx:]
-    return Subset(full_dataset, train_indices), Subset(full_dataset, val_indices)
+    else:
+        raise ValueError("Dataset does not support train_test_split method")
 
 def update_configs(model_config, args, fields):
     cross_update = lambda a, b, field_name: (
@@ -200,8 +193,9 @@ def update_configs(model_config, args, fields):
     for f in fields:
         cross_update(model_config, args, f)
 
-def load_model(model_config: Emu3Config, model_name_or_path: str) -> Emu3LatentActionTokenizer:
-    return Emu3LatentActionTokenizer(config=model_config, pretrain_vlm_path=model_name_or_path)
+def load_model(model_config: Emu3Config) -> Emu3LatentActionTokenizer_raw_image_based:
+    return Emu3LatentActionTokenizer_raw_image_based(config=model_config)
+
 
 def train():
     # Parse arguments
@@ -236,7 +230,7 @@ def train():
         model_config.torch_dtype = torch.bfloat16
 
     # Instantiate model
-    model = load_model(model_config, model_args.model_name_or_path)
+    model = load_model(model_config)
 
     # Trainer setup (logs ce_loss, vq_loss, total_loss per optimizer step)
     trainer = LATTrainer(
@@ -252,18 +246,6 @@ def train():
 
     # Save model
     trainer.save_model(training_args.output_dir)
-
-    # # Train
-    # if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
-    #     trainer.train(resume_from_checkpoint=True)
-    # else:
-    #     trainer.train()
-    #
-    # # Save state and (future) model
-    # trainer.save_state()
-    # torch.cuda.synchronize()
-    # trainer.save_model(training_args.output_dir)
-
 
 
 if __name__ == "__main__":

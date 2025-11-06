@@ -13,7 +13,7 @@ CODE_DIR='/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei'
 DATA_DIR='/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei'
 
 DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl"
-EXP_NAME=train_navsim_lat_vqvae_navsim
+EXP_NAME=train_navsim_lat_200k # train_navsim_lat_vqvae_raw_img_w_act_loss_200k_dino_enc
 
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
@@ -26,10 +26,9 @@ export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
 #   --master_port=${MASTER_PORT} \
 #   train/train_lat.py \
 #   --model_name_or_path ${DATA_DIR}/logs/train_nuplan_6va_v0.2_multi_node \
-#   --model_config_path ${CODE_DIR}/configs/lat_fast_video.json \
-#   --deepspeed scripts/sft/zero3_offload.json \
+#   --model_config_path ${CODE_DIR}/configs/lat_fast_video_raw_image.json \
 #   --output_dir logs/${EXP_NAME} \
-#   --learning_rate 5e-5 \
+#   --learning_rate 1e-4 \
 #   --weight_decay 0.1 \
 #   --max_grad_norm 5.0 \
 #   --adam_beta1 0.9 \
@@ -38,29 +37,36 @@ export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
 #   --bf16 True \
 #   --tf32 True \
 #   --data_path ${DATAPATH} \
-#   --max_steps 3000 \
+#   --max_steps 200000 \
 #   --dataloader_num_workers 12 \
 #   --lr_scheduler_type cosine \
-#   --warmup_steps 200 \
-#   --per_device_train_batch_size 12 \
+#   --warmup_steps 1000 \
+#   --per_device_train_batch_size 32 \
 #   --frames 1 \
 #   --max_position_embeddings 1500 \
 #   --seed 0 \
-#   --logging_steps 5 \
-#   --gradient_checkpointing True \
+#   --logging_steps 100 \
+#   --gradient_checkpointing False \
 #   --gradient_accumulation_steps 1 \
 #   --save_strategy no \
 #   --save_steps 50000 \
 #   --evaluation_strategy steps \
-#   --eval_steps 500 \
+#   --eval_steps 5000 \
 #   --per_device_eval_batch_size 4 \
 #   --eval_accumulation_steps 1 \
 #   --driving True \
-#   --report_to tensorboard
+#   --report_to tensorboard \
+#   --ddp_find_unused_parameters false \
+
 
 # Inference
 python inference/vla/inference_vision_lat.py \
-  --emu_hub logs/${EXP_NAME} \
-  --test_data_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl \
-  --output_dir logs/${EXP_NAME}/vis_recon \
-  --vision_tokenizer_path ${DATA_DIR}/pretrained_models/Emu3-VisionTokenizer
+  --model_dir logs/${EXP_NAME} \
+  --test_data_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl \
+  --output_dir logs/${EXP_NAME}/vis_recon_test \
+  --split_by_direction \
+# --test_performance \
+#  --force_vq_codes "100,46,66,104,11,75,33,89" \
+
+
+
