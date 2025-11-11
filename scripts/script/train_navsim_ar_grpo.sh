@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 
-set -euo pipefail
-
 # Distributed setup
 WORLD_SIZE=1
 RANK=0
@@ -10,15 +8,15 @@ MASTER_PORT=23456
 NGPUS=8
 
 # Data and resources
-DATAPATH='/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl'
-ACTION_TOKENIZER_PATH='/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/pretrained_models/fast'
-NORM_STATS_PATH='/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/configs/normalizer_navsim_trainval/norm_stats.json'
+DATAPATH='/sda1/shuyao_shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl'
+ACTION_TOKENIZER_PATH='/sda1/shuyao_shang/VLA_Emu_Huawei/pretrained_models/fast'
+NORM_STATS_PATH='/sda1/shuyao_shang/VLA_Emu_Huawei/configs/normalizer_navsim_trainval/norm_stats.json'
 
 # Experiment
-EXP_NAME=train_navsim_ar_grpo_debug
+EXP_NAME=train_navsim_ar_grpo_full_ft
 
 export PYTHONPATH=$(pwd)
-export PYTHONPATH="/mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONPATH"
+export PYTHONPATH="/sda1/shuyao_shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONPATH"
 
 torchrun \
  --nproc_per_node=${NGPUS} \
@@ -27,9 +25,9 @@ torchrun \
  --master_addr=${MASTER_ADDR} \
  --master_port=${MASTER_PORT} \
  train/train_ar_grpo.py \
- --model_name_or_path /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/logs/train_navsim_ar_vava_fixed_10k \
- --pretrain_vlm_path /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node \
- --model_config_path /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/configs/pi0_fast_video.json \
+ --model_name_or_path /sda1/shuyao_shang/VLA_Emu_Huawei/logs/train_navsim_ar_vava_fixed_10k \
+ --pretrain_vlm_path /sda1/shuyao_shang/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node \
+ --model_config_path /sda1/shuyao_shang/VLA_Emu_Huawei/configs/pi0_fast_video.json \
  --deepspeed scripts/sft/zero3_offload.json \
  --output_dir logs/${EXP_NAME} \
  --learning_rate  5e-6 \
@@ -43,8 +41,8 @@ torchrun \
  --bf16 True \
  --tf32 True \
  --data_path ${DATAPATH} \
- --freeze_vlm True \
- --max_steps 6000 \
+ --freeze_vlm False \
+ --max_steps 4000 \
  --dataloader_num_workers 12 \
  --lr_scheduler_type cosine_with_min_lr \
  --warmup_steps 100 \
@@ -53,11 +51,11 @@ torchrun \
  --action_frames 8 \
  --max_position_embeddings 1400 \
  --seed 0 \
- --logging_steps 10 \
+ --logging_steps 1 \
  --gradient_checkpointing True \
  --gradient_accumulation_steps 4 \
- --save_strategy steps \
- --save_steps 4000 \
+ --save_strategy no \
+ --save_steps 500000 \
  --evaluation_strategy no \
  --report_to tensorboard \
  --actions_format fast \

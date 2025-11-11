@@ -63,10 +63,12 @@ export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
 python inference/vla/inference_vision_lat.py \
   --model_dir logs/${EXP_NAME} \
   --test_data_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl \
-  --output_dir logs/${EXP_NAME}/vis_recon_test \
+  --output_dir logs/${EXP_NAME}/vis_recon_test_add_agent_stop \
   --split_by_direction \
-# --test_performance \
-#  --force_vq_codes "100,46,66,104,11,75,33,89" \
+  --test_performance \
+#  --force_vq_codes "40,28,90,33,102,102,52,9" \
+
+
 
 
 

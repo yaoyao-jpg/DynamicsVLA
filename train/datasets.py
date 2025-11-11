@@ -19,6 +19,13 @@ from models.tokenizer.action_tokenizer import ActionTokenizer
 from transformers import AutoModel, AutoImageProcessor, GenerationConfig, AutoProcessor
 from torch.utils.data import Subset
 
+# 获取当前脚本的目录
+current_dir = os.path.dirname(os.path.abspath(__file__))
+# 获取父目录(即包含train和reference的目录)
+parent_dir = os.path.dirname(current_dir)
+# 添加reference/Emu3路径到sys.path
+sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
+from emu3.mllm import Emu3LatentActionTokenizer_raw_image_based
 
 class Emu3SFTDataset(Dataset):
 
@@ -470,313 +477,6 @@ class Emu3SFTDataset(Dataset):
         return imgstr
 
 
-class Emu3WorldModelDataset(Emu3SFTDataset):
-
-    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
-        super().__init__(args, tokenizer=tokenizer)
-        dataset_weights = {
-            'rt1': 0.3,
-            'droid_fast': 0.2,
-            'oxembodiment/bridge': 1.0,
-            'oxembodiment/toto': 1.0,
-            'oxembodiment/taco_play': 1.0,
-            'oxembodiment/fmb': 1.0,
-            'oxembodiment/maniskill': 0.5,
-            'oxembodiment/kuka': 0.1,
-            'oxembodiment/berkeley_autolab_ur5': 1.0,
-            'calvin': 0.8,
-            'libero': 1.0,
-        }
-        self.datasets_weight = args.datasets_weight
-        if self.datasets_weight:
-            self.sample_weights = [dataset_weights.get(d["dataset"], 1.0) for d in self.data]
-        self.without_text = args.without_text
-
-    def __getitem__(self, index: int):
-
-        scene = self.data[index]
-
-        if self.without_text:
-            prompt = ""
-        else:
-            prompt = scene["text"]
-
-        image_tokens_path = scene["image"]
-
-        # handle different dataset fps for post training
-        fps = self.get_fps_for_path(image_tokens_path)
-
-        if fps is not None:
-            self.action_frames = fps
-
-        if self.T > 1 and self.video_format == "interleave":
-            if len(image_tokens_path) > self.T * self.action_frames:
-                frames_num = self.T * self.action_frames
-            else:
-                frames_num = (len(image_tokens_path) // self.action_frames) * self.action_frames
-        else:
-            frames_num = self.action_frames if len(image_tokens_path) >= self.action_frames else len(image_tokens_path)
-
-        if self.use_gripper and "gripper_image" in scene:
-            gripper = scene["gripper_image"]
-            image_tokens, gripper_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num, gripper=gripper)
-        else:
-            image_tokens = self.random_frames_to_tensor(image_tokens_path, frames_num)
-
-            # video VLA
-        if self.video_format == "interleave":
-            text_prompt = self.tokenizer.bos_token + prompt
-            image_tokens = image_tokens[0::self.action_frames, ...]
-            if self.use_gripper and "gripper_image" in scene:
-                gripper_tokens = gripper_tokens[0::self.action_frames, ...]
-
-            sample_text = self.tokenizer(text_prompt, padding=False, return_token_type_ids=False, return_tensors="pt")
-            sample_input_ids = sample_text["input_ids"][0]
-            sample_attention_mask = sample_text["attention_mask"][0]
-
-            labels = torch.full((self.tokenizer.model_max_length,), fill_value=-100, dtype=torch.long)
-            for i in range(len(image_tokens)):
-                image_prompt = self.format_video_prompt(image_tokens[i:i + 1])
-                if self.use_gripper and "gripper_image" in scene:
-                    gripper_prompt = self.format_video_prompt(gripper_tokens[i:i + 1])
-                    image_prompt += gripper_prompt
-                sample_img = self.tokenizer(image_prompt, padding=False, return_token_type_ids=False,
-                                            return_tensors="pt")
-                image_input_ids = sample_img["input_ids"][0]
-                image_attention_mask = sample_img["attention_mask"][0]
-
-                sample_input_ids = torch.cat([sample_input_ids, image_input_ids], dim=-1)
-                sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask], dim=-1)
-                labels[len(sample_input_ids) - len(image_input_ids):len(sample_input_ids)] = image_input_ids
-
-            if self.args.apply_loss_on_only_vision:
-                labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels,
-                                     self.args.ignore_index)
-
-            sample = self.tokenizer.pad(
-                {
-                    "input_ids": sample_input_ids,
-                    "attention_mask": sample_attention_mask,
-                    "labels": labels
-                },
-                padding="max_length",
-                return_tensors="pt"
-            )
-            for k, v in sample.items():
-                sample[k] = v.squeeze(0)
-
-        else:
-            raise NotImplementedError("Only interleave video format is supported for world model dataset.")
-
-        return sample
-
-
-class Emu3RealRobotDataset(Emu3SFTDataset):
-
-    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
-        super().__init__(args, tokenizer=tokenizer)
-        self.use_views = ['cam_high', 'cam_left_wrist', 'cam_right_wrist']
-
-    def random_frames_to_tensor(self, img_list, T, action_prompt=None, wrist=None):
-
-        start_idx = random.randint(0, len(img_list) - T)
-
-        selected_frames = [np.load(img_path) for img_path in img_list[start_idx:start_idx + T]]
-        tensor_frames = [torch.from_numpy(frame) for frame in selected_frames]
-        tensor = torch.stack(tensor_frames, dim=1)
-
-        wrist_left = wrist["cam_left_wrist"]
-        wrist_right = wrist["cam_right_wrist"]
-
-        selected_actions = action_prompt[start_idx:start_idx + T]
-
-        select_wrist_left = [torch.from_numpy(np.load(img_path)) for img_path in wrist_left[start_idx:start_idx + T]]
-        select_wrist_right = [torch.from_numpy(np.load(img_path)) for img_path in wrist_right[start_idx:start_idx + T]]
-
-        tensor_wrist_left = torch.stack(select_wrist_left, dim=1)
-        tensor_wrist_right = torch.stack(select_wrist_right, dim=1)
-
-        return tensor.squeeze(0), tensor_wrist_left.squeeze(0), tensor_wrist_right.squeeze(0), selected_actions
-
-    def __getitem__(self, index: int):
-
-        scene = self.data[index]
-
-        prompt = scene["text"]
-
-        image_tokens_path = scene["cam_high"]
-
-        if self.T > 1 and self.video_format == "interleave":
-            if len(image_tokens_path) > self.T * self.action_frames:
-                frames_num = self.T * self.action_frames
-            else:
-                frames_num = (len(image_tokens_path) // self.action_frames) * self.action_frames
-        else:
-            frames_num = self.action_frames if len(image_tokens_path) >= self.action_frames else len(image_tokens_path)
-
-        # use action information
-        if self.actions:
-            action = scene["action"]
-            image_tokens, wrist_left_token, wrist_right_token, action_tokens = self.random_frames_to_tensor(
-                image_tokens_path, frames_num, action_prompt=action, wrist=scene)
-
-            if self.video_format == "interleave":
-                if self.actions_format == "fast":
-                    if isinstance(action_tokens, list):
-                        tensor_list = [torch.tensor(item).unsqueeze(0) for item in action_tokens]
-                        # Concatenate tensors along the first dimension
-                        action_tokens = torch.cat(tensor_list, dim=0)
-                    action_tokens = action_tokens.reshape(-1, self.action_frames, action_tokens.shape[-1])
-                    action_ids = self.action_tokenizer(action_tokens)
-                    self.last_vocab_idx = self.tokenizer.pad_token_id - 1
-                    action_ids = [self.last_vocab_idx - torch.tensor(id) for id in action_ids]
-
-                else:
-                    raise ValueError(f"Invalid actions_format: {self.actions_format}")
-            else:
-                if self.actions_format == "openvla":
-                    action_tokens = action_tokens.flatten()
-                    action_ids = self.action_tokenizer(action_tokens)
-                elif self.actions_format == "text":
-                    action_str = "\n".join(",".join(f"{num:.2f}" for num in row) for row in action_tokens)
-                    action_prompt = self.act_template.format(action_prompt=action_str)
-                elif self.actions_format == "continuous":
-                    action_continuous = action_tokens
-                elif self.actions_format == "fast":
-                    if isinstance(action_tokens, list):
-                        tensor_list = [torch.tensor(item).unsqueeze(0) for item in action_tokens]
-                        # Concatenate tensors along the first dimension
-                        action_tokens = torch.cat(tensor_list, dim=0)
-                    action_ids = self.action_tokenizer(action_tokens)[0]
-                    self.last_vocab_idx = self.tokenizer.pad_token_id - 1
-                    action_ids = [self.last_vocab_idx - id for id in action_ids]
-                else:
-                    raise ValueError(f"Invalid actions_format: {self.actions_format}")
-        else:
-            raise ValueError("Action information is required for this dataset.")
-
-        # video VLA
-        if self.video_format == "interleave":
-            text_prompt = self.tokenizer.bos_token + prompt
-            image_tokens = image_tokens[0::self.action_frames, ...]
-            if self.use_gripper:
-                gripper_tokens = gripper_tokens[0::self.action_frames, ...]
-
-            sample_text = self.tokenizer(text_prompt, padding=False, return_token_type_ids=False, return_tensors="pt")
-            sample_input_ids = sample_text["input_ids"][0]
-            sample_attention_mask = sample_text["attention_mask"][0]
-
-            labels = torch.full((self.tokenizer.model_max_length,), fill_value=-100, dtype=torch.long)
-            for i in range(len(image_tokens)):
-                image_prompt = self.format_video_prompt(image_tokens[i:i + 1])
-                if self.use_gripper:
-                    gripper_prompt = self.format_video_prompt(gripper_tokens[i:i + 1])
-                    image_prompt += gripper_prompt
-                sample_img = self.tokenizer(image_prompt, padding=False, return_token_type_ids=False,
-                                            return_tensors="pt")
-                image_input_ids = sample_img["input_ids"][0]
-                image_attention_mask = sample_img["attention_mask"][0]
-                if self.actions:
-                    if self.actions_format == "fast":
-                        action_sample = self.wrap_action_sequence(action_ids[i].tolist())
-                        sample_input_ids = torch.cat([sample_input_ids, image_input_ids, action_sample], dim=-1)
-                        sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask,
-                                                           torch.ones_like(action_sample, dtype=torch.long)], dim=-1)
-                        action_start = len(sample_input_ids) - len(action_sample)
-                        action_end = len(sample_input_ids)
-                        if self.args.apply_loss_on_only_action:
-                            labels[action_start:action_end] = action_sample
-                        else:  # Otherwise, fill both vision and action parts in the labels
-                            labels[action_start - len(image_input_ids):action_start] = image_input_ids
-                            labels[action_start:action_end] = action_sample
-                else:
-                    sample_input_ids = torch.cat([sample_input_ids, image_input_ids], dim=-1)
-                    sample_attention_mask = torch.cat([sample_attention_mask, image_attention_mask], dim=-1)
-                    labels[len(sample_input_ids) - len(image_input_ids):len(sample_input_ids)] = image_input_ids
-
-            sample = self.tokenizer.pad(
-                {
-                    "input_ids": sample_input_ids,
-                    "attention_mask": sample_attention_mask,
-                    "labels": labels
-                },
-                padding="max_length",
-                return_tensors="pt"
-            )
-            for k, v in sample.items():
-                sample[k] = v.squeeze(0)
-        # VLA Baseline (Img)
-        else:
-            image_tokens = image_tokens[0:self.T, ...]
-            image_prompt = self.format_video_prompt(image_tokens)
-
-            wrist_left_tokens = wrist_left_token[0:self.T, ...]
-            wrist_right_tokens = wrist_right_token[0:self.T, ...]
-            wrist_left_prompt = self.format_video_prompt(wrist_left_tokens)
-            wrist_right_prompt = self.format_video_prompt(wrist_right_tokens)
-            image_prompt = image_prompt + wrist_left_prompt + wrist_right_prompt
-
-            input = self.tokenizer.bos_token + prompt + image_prompt
-
-            sample = self.tokenizer(
-                input,
-                padding=False,
-                return_token_type_ids=False,
-                return_tensors="pt",
-            )
-            labels = sample["input_ids"]
-
-            # only use vision loss
-            if self.args.apply_loss_on_only_vision:
-                labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels,
-                                     self.args.ignore_index)
-
-            sample["labels"] = labels
-            for k, v in sample.items():
-                sample[k] = v.squeeze(0)
-
-            # based on the actions_format, append the action information to the sample
-            if self.actions:
-                if self.actions_format == "openvla":
-                    action_sample = self.wrap_action_sequence(action_ids)
-                    sample["input_ids"] = torch.cat([sample["input_ids"], action_sample], dim=-1)
-
-                    # Update attention_mask
-                    action_mask = torch.ones_like(action_sample, dtype=torch.long)
-                    sample["attention_mask"] = torch.cat([sample["attention_mask"], action_mask], dim=-1)
-
-                    action_labels = action_sample.clone()  # Clone action_sample for labels
-                    sample["labels"] = torch.cat([sample["labels"], action_labels], dim=-1)
-
-                # FAST
-                elif self.actions_format == "fast":
-                    if self.args.apply_loss_on_only_action:
-                        sample['labels'] = torch.full_like(sample['labels'], self.args.ignore_index)
-                    sample = self.append_action_to_sample(sample, action_ids)
-
-                # Flow Matching
-                elif self.actions_format == "continuous":
-                    boa_token_id = self.tokenizer.encode(self.tokenizer.boa_token)[0]
-                    sample = self.append_boa_to_sample(sample, [boa_token_id])
-                    sample["action"] = action_continuous
-
-            # finally, do padding
-            sample = self.tokenizer.pad(
-                sample,
-                padding="max_length",
-                return_tensors="pt"
-            )
-
-            for k, v in sample.items():
-                sample[k] = v.squeeze(0)
-
-            if "labels" in sample:
-                sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length,
-                                                   self.args.ignore_index)
-
-        return sample
-
-
 class Emu3DrivingDataset(Emu3SFTDataset):
 
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
@@ -935,7 +635,6 @@ class Emu3DrivingDataset(Emu3SFTDataset):
 
 
 class Emu3DrivingVAVADataset(Emu3SFTDataset):
-
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
         super().__init__(args, tokenizer=tokenizer)
         self.pre_action_frames = args.pre_action_frames  # 3
@@ -957,11 +656,15 @@ class Emu3DrivingVAVADataset(Emu3SFTDataset):
             for i, name in enumerate(self.text_name_list)
         }
 
+        self.indices = np.arange(len(self.data))  # 视图索引
+        self.is_train = True
+
     def random_frames_to_tensor(self, img_list, T, num_frames, action_prompt=None, gripper=None, do_flip=False):
         start_idx = self.cur_idx # 3
         selected_frames = []
 
-        for image_path in img_list[start_idx - 2 * (num_frames - 1):start_idx + 1:2]:  #
+        for image_path in img_list[start_idx - 2 * (num_frames - 1):start_idx + 1:2]:
+            real_image_path = image_path
             real_image_path = image_path.replace("/home/yingyan.li/repo/VLA_Emu_Huawei", "/sda1/shuyao_shang/VLA_Emu_Huawei")
             real_image_path = real_image_path.replace("/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei","/sda1/shuyao_shang/VLA_Emu_Huawei")
             selected_frames.append(np.load(real_image_path).reshape(1, 18, 32))
@@ -1142,9 +845,34 @@ class Emu3DrivingVAVA_AR_Dataset(Emu3DrivingVAVADataset):
     - 同时提供 pre_action（连续）、cmd（one-hot）以供模型构造 <state> token。
     注意：不再把完整序列作为 labels 回传；labels 专用于 AR 的 token 监督。
     """
+    def __len__(self):
+        return len(self.indices)
+
+    def train_test_split(self, test_size=0.01, seed=42):
+        total_size = len(self.data)
+        all_indices = np.arange(total_size)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(all_indices)
+
+        split = int(total_size * (1 - test_size))
+        train_indices = all_indices[:split]
+        val_indices = all_indices[split:]
+
+        # 做两个浅拷贝，分别设置视图与标记
+        train_set = copy.copy(self)
+        val_set = copy.copy(self)
+
+        train_set.indices = train_indices
+        val_set.indices = val_indices
+
+        train_set.is_train = True
+        val_set.is_train = False
+
+        return {"train": train_set, "test": val_set}
 
     def __getitem__(self, index: int):
-        scene = self.data[index]
+        real_index = self.indices[index]  # 用视图索引映射到原始 data
+        scene = self.data[real_index]
 
         # 如果scene有token这个key，Token转为16进制tensor
         token = scene.get("token", None)
@@ -1345,128 +1073,6 @@ class Emu3DrivingVAVA_AR_Dataset(Emu3DrivingVAVADataset):
         return out
 
 
-class Emu3Driving_LatentActionTokenizer_EMU3_tokenized_Dataset(Emu3SFTDataset):
-    """
-    Dataset for training a Latent Action VQ-VAE tokenizer on driving data.
-    - Uses scene["image"] as img_t and scene["pre_1s_image"] as img_{t+1} (per user spec)
-    - Wraps both with the standard format_video_prompt
-    - Concatenates pre_1s (with BOS) then current (no BOS) to match Emu3DrivingVAVADataset formatting
-    - No text and no action are used/returned
-    """
-
-    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
-        super().__init__(args, tokenizer=tokenizer)
-        # Follow driving datasets' convention for deterministic frame selection
-        self.cur_idx = args.cur_frame_idx if hasattr(args, "cur_frame_idx") else 3
-        self.rng = random.Random(args.seed if hasattr(args, 'seed') else 42)
-        # 生成 {str: one-hot tensor} 映射
-        self.text_name_list = [
-            "go left",
-            "go straight",
-            "go right",
-            "unknown",
-        ]
-        self.prompt2vec = {
-            name: F.one_hot(torch.tensor(i), num_classes=len(self.text_name_list)).float()
-            for i, name in enumerate(self.text_name_list)
-        }
-        self.random_frame_sampling = False
-
-    def train_test_split(self, test_size=0.05, seed=42):
-        total_size = len(self.data)
-        indices = np.arange(total_size)
-        rng = np.random.default_rng(seed)
-        rng.shuffle(indices)
-
-        split = int(total_size * (1 - test_size))
-        train_indices = indices[:split]
-        val_indices = indices[split:]
-
-        train_set = Subset(self, train_indices)
-        val_set = Subset(self, val_indices)
-        return {"train": train_set, "test": val_set}
-
-    def random_frames_to_tensor(self, img_list, num_frames, frame_idx):
-        """
-        Select frames around current index with step 2, like Emu3DrivingVAVADataset,
-        and return a tensor of shape [frames, H, W].
-        """
-        selected_frames = []
-        # Align with Emu3DrivingVAVADataset path handling
-        image_path = img_list[frame_idx]
-        # real_image_path = image_path.replace("/home/yingyan.li/repo/VLA_Emu_Huawei", "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei")
-        # real_image_path = real_image_path.replace("/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei", "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei")
-        real_image_path = image_path
-        arr = np.load(real_image_path) # [1, 18, 32]
-        if arr.ndim == 2:
-            arr = arr.reshape(1, arr.shape[0], arr.shape[1])
-        selected_frames.append(arr)
-
-        tensor_frames = [torch.from_numpy(frame) for frame in selected_frames]
-        img_tensor = torch.stack(tensor_frames, dim=1)  # [1, T, H, W]
-        return img_tensor.squeeze(0)  # [1, 18, 32], 即 [T, H, W]
-
-    def __getitem__(self, index: int):
-        scene = self.data[index]
-
-        if self.random_frame_sampling:
-            # 在len(L) -3 >= i >= 3中随机选择一个, 必须是奇数
-            cur_idx = 1
-        else:
-            cur_idx = 1 # self.cur_idx
-
-        # Current and next (per user spec, order: image -> pre_1s_image)
-        image_tokens_path = scene["image"]
-        pre_image_tokens_path = scene["pre_1s_image"]
-
-        # Determine number of frames to take per sequence
-        num_frames = self.T # 暂时硬编码为1
-
-        # Build video tokens
-        cur_image_tokens = self.random_frames_to_tensor(image_tokens_path, num_frames, cur_idx) # [1, 18, 32]
-        fut_image_tokens = self.random_frames_to_tensor(image_tokens_path, num_frames, cur_idx + 2) # [1, 18, 32]
-
-        # Wrap with standard video prompt
-        cur_image_prompt = self.format_video_prompt(cur_image_tokens)
-        fut_image_prompt = self.format_video_prompt(fut_image_tokens)
-
-        # Assemble inputs (match Emu3DrivingVAVADataset: pre has BOS, current no BOS)
-        cur_input = self.tokenizer.bos_token + cur_image_prompt
-        fut_input = fut_image_prompt
-
-        # Tokenize without padding first
-        fut_sample = self.tokenizer(fut_input, padding=False, return_token_type_ids=False, return_tensors="pt",)
-        cur_sample = self.tokenizer(cur_input, padding=False, return_token_type_ids=False, return_tensors="pt",)
-
-        # Squeeze batch dim
-        fut_sample = {k: v.squeeze(0) for k, v in fut_sample.items()}
-        cur_sample = {k: v.squeeze(0) for k, v in cur_sample.items()}
-
-        # Return two separate sequences for VQ-VAE tokenizer (no labels, no padding)
-        # Build concatenated encoder input: <img_t><img_{t+1}>
-        encoder_input_ids = torch.cat([cur_sample["input_ids"], fut_sample["input_ids"]], dim=-1)
-        encoder_attention_mask = torch.cat([cur_sample["attention_mask"], fut_sample["attention_mask"]], dim=-1)
-
-        # 动作（连续）
-        prompt = scene["text"][cur_idx] # O_{t} prompt
-        fut_action = scene["action"][cur_idx:cur_idx+2]
-        pre_action = scene["pre_1s_action"][0:3]
-
-        return {
-            "input_ids": encoder_input_ids,
-            "img_cur_input_ids": cur_sample["input_ids"],        # [10:-2]是img token
-            "img_cur_attention_mask": cur_sample["attention_mask"],
-            "img_fut_input_ids": fut_sample["input_ids"],      # [9:-2]是img token
-            "img_fut_attention_mask": fut_sample["attention_mask"],
-            "encoder_input_ids": encoder_input_ids,
-            "encoder_attention_mask": encoder_attention_mask,
-            # 连续动作与状态
-            "fut_action": torch.tensor(np.array(fut_action), dtype=torch.float),
-            "pre_action": torch.tensor(np.array(pre_action), dtype=torch.float),
-            "cmd": self.prompt2vec[prompt],
-        }
-
-
 class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
     """
     Dataset for training a Latent Action VQ-VAE tokenizer on driving data.
@@ -1495,9 +1101,17 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
         self.is_train = True  # 默认训练态
         self.random_pair_sampling = True
         self.indices = np.arange(len(self.data))  # 视图索引
+        if "nuplan" in self.args.data_path:
+            self.use_nuplan_data = True
+        else:
+            self.use_nuplan_data = False
 
-        self._Q01 = np.array([-0.01789146974507183, -0.19088272509455573, -0.1892357842470911], dtype=np.float64)
-        self._Q99 = np.array([6.199554522088146, 0.24262804072441968, 0.1804889553518122], dtype=np.float64)
+        if self.use_nuplan_data:
+            self._Q01 = np.array([-0.015737286419245877, -0.13853771457343456, -0.1341007161638244], dtype=np.float64)
+            self._Q99 = np.array([6.729303607290677, 0.16240628856753858, 0.1347760371865045], dtype=np.float64)
+        else:
+            self._Q01 = np.array([-0.01789146974507183, -0.19088272509455573, -0.1892357842470911], dtype=np.float64)
+            self._Q99 = np.array([6.199554522088146, 0.24262804072441968, 0.1804889553518122], dtype=np.float64)
 
     def train_test_split(self, test_size=0.01, seed=42):
         total_size = len(self.data)
@@ -1553,15 +1167,21 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
         return np.array([x, y, yaw])
 
     def __len__(self):
+        if self.use_nuplan_data:
+            return len(self.indices) * 200
         return len(self.indices)
 
     def __getitem__(self, index: int):
+        len_data = len(self.indices)
+        index = index % len_data
         real_index = self.indices[index]   # 用视图索引映射到原始 data
         scene = self.data[real_index]
 
         if self.random_pair_sampling:
-            # 随机选择0 - 9 之间的数
-            cur_idx = self.rng.randint(0, 9)
+            if self.use_nuplan_data:
+                cur_idx = self.rng.randint(0, len(scene["image"]) - 11)
+            else:
+                cur_idx = self.rng.randint(0, len(scene["image"]) - 3)
         else:
             cur_idx = 3
 
@@ -1570,25 +1190,30 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
 
         # 动作（连续）
         prompt = scene["text"][cur_idx] # O_{t} prompt
-        fut_action = scene["action"][cur_idx:cur_idx+2]
-        pre_action = scene["pre_1s_action"][0:3]
+        if self.use_nuplan_data:
+            fut_action = scene["action"][cur_idx][:2]
+        else:
+            fut_action = scene["action"][cur_idx:cur_idx+2]
 
         # abs_action
         abs_fut_action = self.convert_relative_action_to_global_action(np.array(fut_action))
 
         img_cur_raw = self.load_raw_image_tensor(image_tokens_path[cur_idx])
-        img_fut_raw = self.load_raw_image_tensor(image_tokens_path[cur_idx + 2])
+
+        if self.use_nuplan_data:
+            img_fut_raw = self.load_raw_image_tensor(image_tokens_path[cur_idx + 10])
+        else:
+            img_fut_raw = self.load_raw_image_tensor(image_tokens_path[cur_idx + 2])
 
         return {
             "input_ids": torch.tensor([0]),
             "img_cur_raw": img_cur_raw,
             "img_fut_raw": img_fut_raw,
-            # 连续动作与状态
             "fut_action": torch.tensor(np.array(fut_action)),
-            "abs_fut_action": torch.tensor(np.array(abs_fut_action)),
-            "pre_action": torch.tensor(np.array(pre_action)),
+            "abs_fut_action": torch.tensor(abs_fut_action),
             "cmd": self.prompt2vec[prompt],
         }
+
 
 class Emu3DrivingVAVA_AR_Dataset_raw_image(Emu3DrivingVAVADataset):
     """
@@ -1648,9 +1273,6 @@ class Emu3DrivingVAVA_AR_Dataset_raw_image(Emu3DrivingVAVADataset):
         img_cur_raw = self.load_raw_image_tensor(image_tokens_path[self.cur_idx])
         img_fut_raw = self.load_raw_image_tensor(image_tokens_path[self.cur_idx + 2])
 
-        # 采样帧数
-        frames_num = self.action_frames if len(image_tokens_path) >= self.action_frames else len(image_tokens_path)
-
         # 动作（连续）
         action = scene["action"]
         pre_action = scene["pre_1s_action"]
@@ -1661,9 +1283,6 @@ class Emu3DrivingVAVA_AR_Dataset_raw_image(Emu3DrivingVAVADataset):
         pre_action_tokens = np.array(pre_action_tokens)
 
         # 离散动作 ids（fast）
-        if self.actions_format != "fast":
-            raise ValueError(f"Invalid actions_format for AR dataset: {self.actions_format}")
-
         if isinstance(action_tokens, list):
             tensor_list = [torch.tensor(item).unsqueeze(0) for item in action_tokens]
             action_tokens = torch.cat(tensor_list, dim=0)
@@ -1739,10 +1358,17 @@ class Emu3DrivingVAVA_AR_Dataset_raw_image(Emu3DrivingVAVADataset):
         vlm_ids_no_pad = full["input_ids"][full["attention_mask"].bool()]
 
         boa_positions = (vlm_ids_no_pad == boa_token_id).nonzero(as_tuple=False).flatten()
-        eoa_positions = (vlm_ids_no_pad == eoa_token_id).nonzero(as_tuple=False).flatten()
-        assert boa_positions.numel() == 2 and eoa_positions.numel() == 2, f"Found {boa_positions.numel()} <boa> and {eoa_positions.numel()} <eoa>."
-        boa_idx = boa_positions[-1].item()
-        eoa_idx = eoa_positions[-1].item()
+        if boa_positions.numel() < 2:
+            # 保险：若仅找到1个 <boa>，则使用最后一个
+            assert ValueError
+        else:
+            boa_idx = boa_positions[-1].item()
+        # 从 boa_idx 往后找 eoa
+        try:
+            eoa_rel_idx = (vlm_ids_no_pad[boa_idx:] == eoa_token_id).nonzero(as_tuple=False).flatten()[0].item()
+        except IndexError:
+            raise RuntimeError("无法在完整序列中定位 <eoa>，请检查数据构造是否包含动作片段")
+        eoa_idx = boa_idx + eoa_rel_idx
 
         action_ids_tensor = vlm_ids_no_pad[boa_idx:eoa_idx + 1]
 
@@ -1775,7 +1401,7 @@ class Emu3DrivingVAVA_AR_Dataset_raw_image(Emu3DrivingVAVADataset):
         )
 
         # 固定长度 padding 到 15; 超长截断并确保以 <eoa> 结尾
-        MAX_AR_LEN = 15
+        MAX_AR_LEN = 30
         pad_id = self.tokenizer.pad_token_id
         if action_ids_tensor.shape[0] >= MAX_AR_LEN:
             raise ValueError(f"AR input length {action_ids_tensor.shape[0]} exceeds {MAX_AR_LEN}")
@@ -1809,3 +1435,304 @@ class Emu3DrivingVAVA_AR_Dataset_raw_image(Emu3DrivingVAVADataset):
         }
 
         return out
+
+
+class Emu3DrivingNuplan6VADataset(Emu3SFTDataset):
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
+        super().__init__(args, tokenizer=tokenizer)
+        self.use_previous_actions = args.use_previous_actions
+        self.cur_idx = args.cur_frame_idx
+        self.use_flip = args.use_flip
+        self.rng = random.Random(args.seed if hasattr(args, 'seed') else 42)
+        self.vq_root = args.vq_root if hasattr(args, 'vq_root') else ''
+        self.pre_action_frames = args.pre_action_frames if hasattr(args, 'pre_action_frames') else 3
+        self.resolution = args.resolution if hasattr(args, 'resolution') else (18,32)
+        self.action_hz = args.action_hz if hasattr(args, 'action_hz') else 2  # action采样频率，默认2hz
+        self.va_pair_num = args.va_pair_num if hasattr(args, 'va_pair_num') else 6  # 每个样本的视觉-动作对数量
+
+    def frames_to_tensor(self, img_list, action_prompt, cur_idx):
+        selected_frames = [np.load(osp.join(self.vq_root, img_list[cur_idx])).reshape(1, *self.resolution)] # [1, 18,32]
+        tensor_frames = [torch.from_numpy(frame) for frame in selected_frames] # [1, 18,32]
+        img_tensor = torch.stack(tensor_frames, dim=1) # [1, 1, 18,32]
+        selected_actions = np.array(action_prompt[cur_idx, :2])  # 只选择前两个动作, shape: (2, 3)
+        return img_tensor.squeeze(0), selected_actions
+
+    def train_test_split(self, test_size=0.05, seed=42):
+        total_size = len(self.data)
+        indices = np.arange(total_size)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(indices)
+
+        split = int(total_size * (1 - test_size))
+        train_indices = indices[:split]
+        val_indices = indices[split:]
+
+        train_set = Subset(self, train_indices)
+        val_set = Subset(self, val_indices)
+        return {"train": train_set, "test": val_set}
+
+    def __getitem__(self, index: int):
+        scene = self.data[index]
+
+        start_idx = 15  # TODO: hard code
+        end_idx = len(scene["text"]) - 10 * self.va_pair_num
+
+        cur_idx = self.rng.randint(start_idx, end_idx - 1)
+
+        idx_list = [cur_idx + 10 * i for i in range(self.va_pair_num)]
+
+        image_tokens_path = scene["image"]
+
+        # Prepare tensors for all pairs
+        all_input_ids = []
+        all_labels = []
+        all_attention_masks = []
+
+        for i, idx in enumerate(idx_list):
+            action = scene["action"]
+            prompt = scene["text"][idx]
+            image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, action_prompt=action, cur_idx=idx) # image_tokens: [1, 18, 32], action_tokens: [2, 3]
+            
+            action_ids = self.action_tokenizer(action_tokens)[0]
+            self.last_vocab_idx = self.tokenizer.pad_token_id - 1
+            action_ids = [self.last_vocab_idx - id for id in action_ids]
+
+            image_prompt = self.format_video_prompt(image_tokens)
+            if i == 0:
+                input = self.tokenizer.bos_token + prompt + image_prompt
+            else:
+                input = prompt + image_prompt
+
+            # sample变成 [Text, Image]
+            sample = self.tokenizer(
+                input,
+                padding=False,
+                return_token_type_ids=False,
+                return_tensors="pt",
+            )
+            labels = sample["input_ids"]
+
+            if self.args.apply_loss_on_only_vision:
+                labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels, self.args.ignore_index)
+
+            sample["labels"] = labels
+            for k, v in sample.items():
+                sample[k] = v.squeeze(0)
+
+            # 加入pre_action
+            frame_interval = 5
+            previous_actions = []
+            for i in range(self.pre_action_frames):
+                past_frame_idx = idx - (i + 1) * frame_interval
+                if past_frame_idx >= 0:
+                    previous_actions.append(action[past_frame_idx][0])
+                else:
+                    previous_actions.append(action[idx][0])
+            previous_actions = previous_actions[::-1]
+            previous_actions = np.array(previous_actions)
+
+            previous_action_ids = self.action_tokenizer(previous_actions)[0]
+            previous_action_ids = [self.last_vocab_idx - id for id in previous_action_ids]
+            previous_action_sample = torch.tensor(previous_action_ids, dtype=torch.long)
+
+            previous_action_mask = torch.ones_like(previous_action_sample, dtype=torch.long)
+            previous_action_label = torch.full_like(previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+            # sample变成 [Text, Image, Previous_Action]
+            for key, value in zip(["input_ids", "attention_mask", "labels"], [previous_action_sample, previous_action_mask, previous_action_label]):
+                sample[key] = torch.cat([sample[key], value], dim=-1)
+
+            if self.args.apply_loss_on_only_action:
+                sample['labels'] = torch.full_like(sample['labels'], self.args.ignore_index)
+
+            # sample变成 [Text, Image, Previous_Action, <boa>, Action, <eoa>]
+            sample = self.append_action_to_sample(sample, action_ids)
+
+            all_input_ids.append(sample["input_ids"])
+            all_labels.append(sample["labels"])
+            all_attention_masks.append(sample["attention_mask"])
+
+        sample['input_ids'] = torch.cat(all_input_ids, dim=-1)
+        sample['labels'] = torch.cat(all_labels, dim=-1)
+        sample['attention_mask'] = torch.cat(all_attention_masks, dim=-1)
+
+        sample = self.tokenizer.pad(
+            sample,
+            padding="max_length",
+            return_tensors="pt"
+        )
+
+        for k, v in sample.items():
+            sample[k] = v.squeeze(0)
+
+        if "labels" in sample:
+            sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length, self.args.ignore_index)
+
+        return sample
+
+
+class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
+        super().__init__(args, tokenizer=tokenizer)
+        self.use_previous_actions = args.use_previous_actions
+        self.cur_idx = args.cur_frame_idx
+        self.use_flip = args.use_flip
+        self.rng = random.Random(args.seed if hasattr(args, 'seed') else 42)
+        self.vq_root = args.vq_root if hasattr(args, 'vq_root') else ''
+        self.pre_action_frames = args.pre_action_frames if hasattr(args, 'pre_action_frames') else 3
+        self.resolution = args.resolution if hasattr(args, 'resolution') else (18, 32)
+        self.action_hz = args.action_hz if hasattr(args, 'action_hz') else 2  # action采样频率，默认2hz
+        self.va_pair_num = args.va_pair_num if hasattr(args, 'va_pair_num') else 6  # 每个样本的视觉-动作对数量
+        self.pretrain_lat_path = args.pretrain_lat_path if hasattr(args, 'pretrain_lat_path') else ''
+        self.num_latent_tokens = args.num_latent_tokens if hasattr(args, 'num_latent_tokens') else 8
+
+    def wrap_dynamic_sequence(self, dynamic_ids: List[int]) -> torch.Tensor:
+        dyn_begin = self.tokenizer.encode(self.tokenizer.bod_token)[0]
+        dyn_end = self.tokenizer.encode(self.tokenizer.eod_token)[0]
+        wrapped = [dyn_begin] + list(dynamic_ids) + [dyn_end]
+        return torch.tensor(wrapped, dtype=torch.long)
+
+    def append_dynamic_to_sample(self, sample, dynamic_ids: List[int]):
+        """
+        将动态码序列追加到 sample（只扩展 input_ids/attention_mask，labels 置为 ignore_index）。
+        序列格式：[<bod>, Dynamic..., <eod>]
+        """
+        dyn_sample = self.wrap_dynamic_sequence(dynamic_ids)
+        dyn_mask = torch.ones_like(dyn_sample, dtype=torch.long)
+        dyn_label = dyn_sample.clone()
+
+        for key, value in zip(["input_ids", "attention_mask", "labels"], [dyn_sample, dyn_mask, dyn_label]):
+            sample[key] = torch.cat([sample[key], value], dim=-1)
+        return sample
+
+    def frames_to_tensor(self, img_list, action_prompt, cur_idx):
+        selected_frames = [np.load(osp.join(self.vq_root, img_list[cur_idx])).reshape(1, *self.resolution)]  # [1, 18,32]
+        tensor_frames = [torch.from_numpy(frame) for frame in selected_frames]  # [1, 18,32]
+        img_tensor = torch.stack(tensor_frames, dim=1)  # [1, 1, 18,32]
+        selected_actions = np.array(action_prompt[cur_idx, :2])  # 只选择前两个动作, shape: (2, 3)
+        return img_tensor.squeeze(0), selected_actions
+
+    def train_test_split(self, test_size=0.05, seed=42):
+        total_size = len(self.data)
+        indices = np.arange(total_size)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(indices)
+
+        split = int(total_size * (1 - test_size))
+        train_indices = indices[:split]
+        val_indices = indices[split:]
+
+        train_set = Subset(self, train_indices)
+        val_set = Subset(self, val_indices)
+        return {"train": train_set, "test": val_set}
+
+    def __getitem__(self, index: int):
+        scene = self.data[index]
+
+        start_idx = 15  # TODO: hard code
+        end_idx = len(scene["text"]) - 10 * self.va_pair_num
+
+        cur_idx = self.rng.randint(start_idx, end_idx - 1)
+
+        idx_list = [cur_idx + 10 * i for i in range(self.va_pair_num)]
+
+        image_tokens_path = scene["image"]
+
+        # Prepare tensors for all pairs
+        all_input_ids = []
+        all_labels = []
+        all_attention_masks = []
+
+        for i, idx in enumerate(idx_list):
+            action = scene["action"]
+            prompt = scene["text"][idx]
+            image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, action_prompt=action, cur_idx=idx)  # image_tokens: [1, 18, 32], action_tokens: [2, 3]
+
+            action_ids = self.action_tokenizer(action_tokens)[0]
+            self.last_vocab_idx = self.tokenizer.pad_token_id - 1
+            action_ids = [self.last_vocab_idx - id for id in action_ids]
+
+            image_prompt = self.format_video_prompt(image_tokens)
+            if i == 0:
+                input = self.tokenizer.bos_token + prompt + image_prompt
+            else:
+                input = prompt + image_prompt
+
+            # sample变成 [Text, Image]
+            sample = self.tokenizer(
+                input,
+                padding=False,
+                return_token_type_ids=False,
+                return_tensors="pt",
+            )
+            labels = sample["input_ids"]
+
+            sample["labels"] = labels
+            for k, v in sample.items():
+                sample[k] = v.squeeze(0)
+
+            # 加入pre_action
+            frame_interval = 5
+            previous_actions = []
+            for i in range(self.pre_action_frames):
+                past_frame_idx = idx - (i + 1) * frame_interval
+                previous_actions.append(action[past_frame_idx][0])
+            previous_actions = previous_actions[::-1]
+            previous_actions = np.array(previous_actions)
+
+            previous_action_ids = self.action_tokenizer(previous_actions)[0]
+            previous_action_ids = [self.last_vocab_idx - id for id in previous_action_ids]
+            previous_action_sample = torch.tensor(previous_action_ids, dtype=torch.long)
+
+            previous_action_mask = torch.ones_like(previous_action_sample, dtype=torch.long)
+            previous_action_label = torch.full_like(previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+            # sample变成 [Text, Image, Previous_Action]
+            for key, value in zip(["input_ids", "attention_mask", "labels"], [previous_action_sample, previous_action_mask, previous_action_label]):
+                sample[key] = torch.cat([sample[key], value], dim=-1)
+
+            # 追加 Dynamic 段：[<bod>, Dynamic, <eod>]
+            dyn_indices = scene["dynamic"][idx]  # shape: (Q,)
+            # 过滤无效项（若存在 -1）
+            if isinstance(dyn_indices, list):
+                dyn_indices = np.array(dyn_indices)
+            dyn_indices = dyn_indices.astype(np.int64)
+            # 要求必须都是1-128的值
+            assert np.all(dyn_indices >= 1) and np.all(dyn_indices <= 128), "Dynamic indices must be in the range of 1-128"
+            # 要求shape必须为self.num_latent_tokens
+            assert dyn_indices.shape[0] == self.num_latent_tokens, "Latent code shape mismatch!"
+
+            pad_id = getattr(self.tokenizer, "pad_token_id", 151643)
+            last_action_token_id = pad_id - 1
+            action_vocab_size = 2048
+            last_dynamic_token_id = last_action_token_id - action_vocab_size
+            # 将 VQ indices 映射到词表（放在 action token 段之前）
+            dyn_token_ids = (last_dynamic_token_id - torch.tensor(dyn_indices, dtype=torch.long)).tolist()
+
+            # sample变成 [Text, Image, Previous_Action, <bod>, Dynamic, <eod>]
+            sample = self.append_dynamic_to_sample(sample, dyn_token_ids)
+
+            # sample变成 [Text, Image, Previous_Action, <bod>, Dynamic, <eod>, <boa>, Action, <eoa>]
+            sample = self.append_action_to_sample(sample, action_ids)
+
+            all_input_ids.append(sample["input_ids"])
+            all_labels.append(sample["labels"])
+            all_attention_masks.append(sample["attention_mask"])
+
+        sample['input_ids'] = torch.cat(all_input_ids, dim=-1)
+        sample['labels'] = torch.cat(all_labels, dim=-1)
+        sample['attention_mask'] = torch.cat(all_attention_masks, dim=-1)
+
+        sample = self.tokenizer.pad(
+            sample,
+            padding="max_length",
+            return_tensors="pt"
+        )
+
+        for k, v in sample.items():
+            sample[k] = v.squeeze(0)
+
+        if "labels" in sample:
+            sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length, self.args.ignore_index)
+
+        return sample

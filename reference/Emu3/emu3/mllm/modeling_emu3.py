@@ -31,7 +31,6 @@ import copy
 import lzma
 import pickle
 import numpy as np
-import lpips
 
 import torch
 import torch.hub
@@ -1623,19 +1622,6 @@ class Emu3MoE(Emu3PreTrainedModel):
         else:
             self.use_weight = False
 
-        self.action_experts = config.action_experts if hasattr(config, "action_experts") else False
-        if self.action_experts:
-            action_config = Emu3Config.from_dict(config.action_config)
-            self.vision_loss_weight = action_config.vision_loss_weight
-            self.action_projector = ActionProjector(config.action_dim, action_config.hidden_size)
-            self.action_layers = nn.ModuleList(
-                [Emu3DecoderLayer(action_config, layer_idx) for layer_idx in range(action_config.num_hidden_layers)]
-            )
-            self.action_decoder = FinalLayer(action_config.hidden_size, config.action_dim)
-            # self.rf = FlowMatchingScheduler(sample_method="uniform", s = 1.0)
-            self.rf = FlowMatchingScheduler(sample_method="beta", s=1.0)
-            self.tau_emb = SinusoidalPosEmb(action_config.hidden_size)
-
         # Output head (same as Emu3ForCausalLM)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
@@ -1709,22 +1695,6 @@ class Emu3MoE(Emu3PreTrainedModel):
 
         seq_len = hidden_states.shape[1]
 
-        # processing action
-        if action is not None and self.action_experts and self.training:
-            # Generate noise with the same shape and data type as the action tensor
-            noise = torch.randn_like(action, dtype=action.dtype)
-
-            # Sample tau values and ensure the data type matches the noise tensor
-            tau = self.rf.sample_t(noise.shape[0]).to(noise.dtype)
-
-            noise_action = self.rf.add_noise(action, noise, tau)
-
-            # Use forward_action to compute predictions and updated hidden states
-            velo_pred, hidden_states_refine = self.forward_action(noise_action, tau, hidden_states)
-
-            # flow matching loss
-            loss_action = F.mse_loss(noise - action, velo_pred)
-
         if self.config.pretraining_tp > 1:
             lm_head_slices = self.lm_head.weight.split(self.vocab_size // self.config.pretraining_tp, dim=0)
             logits = [F.linear(hidden_states, lm_head_slices[i]) for i in range(self.config.pretraining_tp)]
@@ -1752,9 +1722,7 @@ class Emu3MoE(Emu3PreTrainedModel):
             shift_labels = shift_labels.to(shift_logits.device)
 
             loss = loss_fct(shift_logits, shift_labels)
-            if action is not None and self.action_experts:
-                loss += loss_action * self.vision_loss_weight
-            # loss = loss_action
+
         if not return_dict:
             output = (logits,) + outputs[1:]
             return (loss,) + output if loss is not None else output
@@ -1831,61 +1799,196 @@ class Emu3MoE(Emu3PreTrainedModel):
                 tuple(past_state.index_select(0, beam_idx.to(past_state.device)) for past_state in layer_past),)
         return reordered_past
 
-    def forward_action(self, z, t, cond):
 
-        # Embed the sampled tau values and adjust the data type to match the noise tensor
-        tau_emb = self.tau_emb(t).to(z.dtype)
+class Emu3Base(Emu3PreTrainedModel):
+    _tied_weights_keys = ["lm_head.weight"]
 
-        # Repeat tau embeddings along the action dimension to match the input shape
-        tau_emb = tau_emb.repeat(1, z.shape[1], 1)
+    def __init__(self, config):
+        super().__init__(config)
 
-        seq_len = cond.shape[1]
+        # Base model (the same as in Emu3ForCausalLM)
+        self.model = Emu3Model(config)
+        self.vocab_size = config.vocab_size
 
-        # Compute action embeddings using the action projector and the tau embeddings
-        action_hidden_states = self.action_projector(z, tau_emb)
+        if hasattr(config, "vision_loss_weight"):
+            self.use_weight = True
+            self.vision_loss_weight = config.vision_loss_weight
+            self.eov_token_id = config.eov_token_id
+            self.bov_token_id = config.bov_token_id
+        else:
+            self.use_weight = False
 
-        # Concat in sequence dimension
-        action_hidden_states = torch.cat([cond, action_hidden_states], dim=1)
-        # transformer layers
-        for action_layer in self.action_layers:
-            action_hidden_states = action_layer(
-                action_hidden_states
-            )[0]
-        hidden_states, action_hidden_states = action_hidden_states[:, :seq_len, :], action_hidden_states[:, seq_len:, :]
-        velo_pred = self.action_decoder(action_hidden_states, tau_emb)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
-        return velo_pred, hidden_states
+        self.post_init()
 
-    def generate_action(self, outputs, sample_steps=20, frames=8, action_dim=7):
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
 
-        input_ids = outputs
-        batch_size, seq_len = input_ids.shape
-        attention_mask = torch.ones_like(input_ids)
-        position_ids = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
+    def set_input_embeddings(self, value):
+        self.model.embed_tokens = value
 
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    def set_output_embeddings(self, new_embeddings):
+        self.lm_head = new_embeddings
+
+    def set_decoder(self, decoder):
+        self.model = decoder
+
+    def get_decoder(self):
+        return self.model
+
+    @add_start_docstrings_to_model_forward(EMU3_INPUTS_DOCSTRING)
+    @replace_return_docstrings(output_type=CausalLMOutputWithPast, config_class=_CONFIG_FOR_DOC)
+    def forward(
+            self,
+            input_ids: torch.LongTensor = None,
+            attention_mask: Optional[torch.Tensor] = None,
+            position_ids: Optional[torch.LongTensor] = None,
+            past_key_values: Optional[List[torch.FloatTensor]] = None,
+            inputs_embeds: Optional[torch.FloatTensor] = None,
+            labels: Optional[torch.LongTensor] = None,
+            use_cache: Optional[bool] = None,
+            output_attentions: Optional[bool] = None,
+            output_hidden_states: Optional[bool] = None,
+            return_dict: Optional[bool] = None,
+    ) -> Union[Tuple, CausalLMOutputWithPast]:
+        r"""
+        Args:
+            labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+                Labels for computing the masked language modeling loss. Indices should either be in `[0, ...,
+                config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
+                (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
+
+        Returns:
+            Example output will be the same as in Emu3ForCausalLM, with the inclusion of MoE-based processing.
+        """
+        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
+        output_hidden_states = (
+            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+        )
+        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+
+        # Decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            output_hidden_states=True,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
         )
 
         hidden_states = outputs[0]
 
-        # action generation
-        z = torch.randn((batch_size, frames, action_dim), dtype=hidden_states.dtype).to(hidden_states.device)
-        dt = 1.0 / sample_steps
+        seq_len = hidden_states.shape[1]
 
-        for i in range(sample_steps, 0, -1):
-            t = i / sample_steps
-            t = torch.tensor([t] * batch_size).to(hidden_states.device)
+        if self.config.pretraining_tp > 1:
+            lm_head_slices = self.lm_head.weight.split(self.vocab_size // self.config.pretraining_tp, dim=0)
+            logits = [F.linear(hidden_states, lm_head_slices[i]) for i in range(self.config.pretraining_tp)]
+            logits = torch.cat(logits, dim=-1)
+        else:
+            logits = self.lm_head(hidden_states)
+        logits = logits.float()
 
-            velo_pred, hidden_states_i = self.forward_action(z, t, cond=hidden_states)
+        loss = None
+        if labels is not None:
+            # Shift so that tokens < n predict n
+            shift_logits = logits[..., :-1, :].contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+            # Flatten the tokens
+            if self.use_weight:
+                weights = torch.ones(self.config.vocab_size)
+                vision_token_range = range(self.bov_token_id, self.eov_token_id + 1)
+                weights[vision_token_range] = self.vision_loss_weight
+                loss_fct = CrossEntropyLoss(weight=weights.to(logits.device))
+            else:
+                loss_fct = CrossEntropyLoss()
+            shift_logits = shift_logits.view(-1, self.config.vocab_size)
+            shift_labels = shift_labels.view(-1)
+            # Enable model parallelism
+            shift_labels = shift_labels.to(shift_logits.device)
 
-            z = z - dt * velo_pred
+            loss = loss_fct(shift_logits, shift_labels)
 
-        return z
+        if not return_dict:
+            output = (logits,) + outputs[1:]
+            return (loss,) + output if loss is not None else output
 
+        return CausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            past_key_values=outputs.past_key_values,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+
+    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, attention_mask=None, inputs_embeds=None, **kwargs):
+        if past_key_values is not None:
+            if isinstance(past_key_values, Cache):
+                cache_length = past_key_values.get_seq_length()
+                past_length = past_key_values.seen_tokens
+                max_cache_length = past_key_values.get_max_length()
+            else:
+                cache_length = past_length = past_key_values[0][0].shape[2]
+                max_cache_length = None
+
+            # Keep only the unprocessed tokens:
+            # 1 - If the length of the attention_mask exceeds the length of input_ids, then we are in a setting where
+            # some of the inputs are exclusivelly passed as part of the cache (e.g. when passing input_embeds as
+            # input)
+            if attention_mask is not None and attention_mask.shape[1] > input_ids.shape[1]:
+                input_ids = input_ids[:, -(attention_mask.shape[1] - past_length):]
+            # 2 - If the past_length is smaller than input_ids', then input_ids holds all input tokens. We can discard
+            # input_ids based on the past_length.
+            elif past_length < input_ids.shape[1]:
+                input_ids = input_ids[:, past_length:]
+            # 3 - Otherwise (past_length >= input_ids.shape[1]), let's assume input_ids only has unprocessed tokens.
+
+            # If we are about to go beyond the maximum cache length, we need to crop the input attention mask.
+            if (
+                    max_cache_length is not None
+                    and attention_mask is not None
+                    and cache_length + input_ids.shape[1] > max_cache_length
+            ):
+                attention_mask = attention_mask[:, -max_cache_length:]
+
+        position_ids = kwargs.get("position_ids", None)
+        if attention_mask is not None and position_ids is None:
+            # create position_ids on the fly for batch generation
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids.masked_fill_(attention_mask == 0, 1)
+            if past_key_values:
+                position_ids = position_ids[:, -input_ids.shape[1]:]
+
+        # if `inputs_embeds` are passed, we only want to use them in the 1st generation step
+        if inputs_embeds is not None and past_key_values is None:
+            model_inputs = {"inputs_embeds": inputs_embeds}
+        else:
+            model_inputs = {"input_ids": input_ids}
+
+        model_inputs.update(
+            {
+                "position_ids": position_ids,
+                "past_key_values": past_key_values,
+                "use_cache": kwargs.get("use_cache"),
+                "attention_mask": attention_mask,
+            }
+        )
+        return model_inputs
+
+    @staticmethod
+    def _reorder_cache(past_key_values, beam_idx):
+        reordered_past = ()
+        for layer_past in past_key_values:
+            reordered_past += (
+                tuple(past_state.index_select(0, beam_idx.to(past_state.device)) for past_state in layer_past),)
+        return reordered_past
 
 # ============================================================================
 # Emu3Pi0 Model - Pi0.5 style Action Expert Integration
@@ -2605,7 +2708,6 @@ class Emu3Pi0(Emu3PreTrainedModel):
     def create_causal_style_attention_mask(vlm_seq_len, action_seq_len, vlm_attention_mask_original,
                                            input_ids, batch_size, device, dtype, boa_token_id=151844,
                                            eoa_token_id=151845, action_is_causal=False,
-                                           visualize=False, save_path="attention_mask_causal_vis.png",
                                            action_attention_mask_1d: Optional[torch.Tensor] = None):
         """
         Create Causal-style attention mask for combined sequence: [VLM Causal] [Action Expert]
@@ -2678,8 +2780,7 @@ class Emu3Pi0(Emu3PreTrainedModel):
                     torch.tensor(0.0, device=device, dtype=dtype),
                     action_mask_quadrant
                 )
-                combined_mask[:, :, action_expert_start:action_expert_end,
-                action_expert_start:action_expert_end] = action_mask_quadrant
+                combined_mask[:, :, action_expert_start:action_expert_end,action_expert_start:action_expert_end] = action_mask_quadrant
             else:
                 combined_mask[:, :, action_expert_start:action_expert_end, action_expert_start:action_expert_end] = 0.0
 
@@ -2694,9 +2795,7 @@ class Emu3Pi0(Emu3PreTrainedModel):
             vlm_visible_to_action_expert_mask = vlm_visible_to_action_expert_mask & vlm_attention_mask_original.bool()
 
             # Expand to fit the mask quadrant shape [B, 1, A_S, VLM_S]
-            vlm_visible_to_action_expert_mask = vlm_visible_to_action_expert_mask.unsqueeze(1).expand(-1,
-                                                                                                      action_seq_len,
-                                                                                                      -1)
+            vlm_visible_to_action_expert_mask = vlm_visible_to_action_expert_mask.unsqueeze(1).expand(-1, action_seq_len, -1)
             vlm_visible_to_action_expert_mask = vlm_visible_to_action_expert_mask.unsqueeze(1)
 
             combined_mask[:, :, action_expert_start:action_expert_end, :vlm_seq_len] = torch.where(
@@ -3661,7 +3760,7 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
         B = vlm_input_ids.size(0)
         bos = torch.full((B, 1), self.boa_token_id, dtype=torch.long, device=device)
 
-        # Fast-path：无梯度缓存（可复用传入缓存�?
+        # Fast-path：无梯度缓存（可复用传入缓存）
         if vlm_k_rope_cache is None or vlm_v_cache is None or vlm_seq_len is None:
             k_cache, v_cache, vlm_seq_len = self._precompute_vlm_kv(
                 vlm_input_ids=vlm_input_ids,
@@ -3699,7 +3798,7 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
 
         return gen_res
 
-    # ---------------- 内部：VLM KV 预计算（可控是否带梯�?& 可�?checkpoint�?----------------
+    # ---------------- 内部：VLM KV 预计算 ----------------
     def _precompute_vlm_kv(
             self,
             vlm_input_ids: torch.LongTensor,
@@ -3739,7 +3838,6 @@ class Emu3AutoRegressive(Emu3PreTrainedModel):
                 v = layer.self_attn.v_proj(normed).view(B, S, kv_heads, head_dim).transpose(1, 2)
 
                 cos, sin = layer.self_attn.rotary_emb(v, seq_len=S)
-                from .modeling_emu3 import apply_rotary_pos_emb  # 与工程一�?
                 _, k_rope = apply_rotary_pos_emb(q, k, cos, sin, vlm_position_ids, unsqueeze_dim=1)
 
                 vlm_k_list.append(k_rope)
@@ -3791,6 +3889,20 @@ class ActionIDConstraintLogitsProcessor:
         scores[~mask] = -float("inf")
         return scores
 
+try:
+    from inference.navsim.navsim.navsim.common.dataclasses import Trajectory
+    from inference.navsim.navsim.navsim.common.dataloader import MetricCacheLoader
+    from inference.navsim.navsim.navsim.evaluate.pdm_score import pdm_score
+    from inference.navsim.navsim.navsim.planning.simulation.planner.pdm_planner.scoring.pdm_scorer import (
+        PDMScorer,
+        PDMScorerConfig,
+    )
+    from inference.navsim.navsim.navsim.planning.simulation.planner.pdm_planner.simulation.pdm_simulator import (
+        PDMSimulator,
+    )
+    from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
+except:
+    pass
 
 class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
     """
@@ -3842,19 +3954,6 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
         self.ref_model = ref_model.eval()
         for p in self.ref_model.parameters():
             p.requires_grad = False
-
-        # PDM scorer
-        from inference.navsim.navsim.navsim.common.dataclasses import Trajectory
-        from inference.navsim.navsim.navsim.common.dataloader import MetricCacheLoader
-        from inference.navsim.navsim.navsim.evaluate.pdm_score import pdm_score
-        from inference.navsim.navsim.navsim.planning.simulation.planner.pdm_planner.scoring.pdm_scorer import (
-            PDMScorer,
-            PDMScorerConfig,
-        )
-        from inference.navsim.navsim.navsim.planning.simulation.planner.pdm_planner.simulation.pdm_simulator import (
-            PDMSimulator,
-        )
-        from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 
         self.metric_cache_loader = MetricCacheLoader(Path("/sda1/shuyao_shang/navsim_workspace/exp/metric_cache_trainval"))
         proposal_sampling = TrajectorySampling(time_horizon=4, interval_length=0.1)
@@ -4079,7 +4178,7 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
 
         # reference policy per-token logprobs (frozen, no grad)
         with torch.no_grad():
-            logp_ref, mask_ref = self.__count_token_logprobs(
+            logp_ref, mask_ref, _ = self.__count_token_logprobs(
                 model=self.ref_model,
                 tokens=tokens,
                 vlm_input_ids=vlm_input_ids,
@@ -4122,7 +4221,7 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
             vlm_k_rope_cache: Optional[list] = None,
             vlm_v_cache: Optional[list] = None,
             vlm_seq_len: Optional[int] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Teacher-forcing per-token logprobs.
         Expect tokens formatted as: [<boa>, ...tokens..., (<eoa>), <pad>].
         Recomputes VLM KV for the given model; set allow_grad=True when counting for the
@@ -4267,7 +4366,19 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
         logp_full = torch.where(target_valid_mask, logp_full, torch.zeros_like(logp_full))
         logp_full = torch.nan_to_num(logp_full, neginf=0.0, posinf=0.0)
 
-        return logp_full, target_valid_mask
+        # === Per-token entropy over allowed action tokens ===
+        # 用 logp_all 直接算：H = -sum(p * logp)
+        logp_for_entropy = logp_all.detach().to(torch.float32)  # 数值更稳
+        p_all = logp_for_entropy.exp()  # [B, T_full, V]
+        entropy_per_token = -(p_all * logp_for_entropy).sum(dim=-1)  # [B, T_full]
+        # 只保留有效标签位置（与 loss 聚合一致），PAD 处置零
+        entropy_per_token = torch.where(target_valid_mask, entropy_per_token, torch.zeros_like(entropy_per_token))
+        entropy_per_token = torch.nan_to_num(entropy_per_token, nan=0.0, posinf=0.0, neginf=0.0)
+        # 按序列做掩码平均，便于日志记录
+        valid_counts = target_valid_mask.sum(dim=1).clamp_min(1)  # [B]
+        mean_entropy = entropy_per_token.sum(dim=1) / valid_counts  # [B]
+
+        return logp_full, target_valid_mask, mean_entropy
 
     # ---- forward: compute GRPO loss ----
     def forward(
@@ -4295,7 +4406,7 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
         G = int(sample_time or self.grpo_sample_time)
         max_new_tokens = getattr(self.config, "max_action_tokens", 15)
 
-        # 优化：如果VLM已冻结，预先计算KV缓存并复�?
+        # 优化：如果VLM已冻结，预先计算KV缓存并复用
         vlm_k_rope_cache = None
         vlm_v_cache = None
         vlm_seq_len = None
@@ -4341,7 +4452,7 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
         attn_rep = rep(vlm_attention_mask) if vlm_attention_mask is not None else None
         pre_rep = rep(pre_action)
         cmd_rep = rep(cmd)
-        logp_cur, mask_cur = self.__count_token_logprobs(
+        logp_cur, mask_cur, mean_entropy = self.__count_token_logprobs(
             model=self.model,
             tokens=tokens_model,
             vlm_input_ids=vlm_ids_rep,
@@ -4353,12 +4464,10 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
             vlm_v_cache=vlm_v_cache,
             vlm_seq_len=vlm_seq_len,
         )  # [N, T_full], [N, T_full]
-        # ratio = (logp_cur - logp_cur.detach()).exp() # [N, T_full]
+
         token_counts = mask_cur.sum(dim=1).clamp_min(1)  # [N]
         logp_per_seq = (logp_cur * mask_cur.to(logp_cur.dtype)).sum(dim=1) / token_counts
         policy_loss = -torch.mean(logp_per_seq * advantages)
-
-        # policy_loss = - torch.mean((ratio * advantages * mask_cur.to(logp_cur.dtype)).sum(dim=1) / token_counts)
 
         # 6) optional KL against reference policy
         kl_loss = torch.tensor(0.0, device=policy_loss.device, dtype=policy_loss.dtype)
@@ -4387,6 +4496,8 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
         reward_max = float(rewards.max().detach().cpu()) if isinstance(rewards, torch.Tensor) else float(rewards)
         reward_min = float(rewards.min().detach().cpu()) if isinstance(rewards, torch.Tensor) else float(rewards)
 
+        mean_entropy_scalar = float(mean_entropy.mean().detach().cpu()) if isinstance(mean_entropy, torch.Tensor) else float(mean_entropy)
+
         self._last_logs = {
             "policy_loss": float(policy_loss.detach().cpu()),
             "kl_loss": float(kl_loss.detach().cpu()) if self.kl_coeff else 0.0,
@@ -4394,6 +4505,7 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
             "std_r": std_r_scalar,
             "reward_max": reward_max,
             "reward_min": reward_min,
+            "mean_entropy": mean_entropy_scalar,
         }
 
         if not return_dict:
@@ -4418,527 +4530,15 @@ class Emu3AutoRegressive_GRPO(Emu3PreTrainedModel):
 # ==============================
 # Latent Action VQ-VAE Tokenizer
 # ==============================
-import math
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+try:
+    import math
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    import lpips
+except:
+    pass
 
-class VectorQuantizer(nn.Module):
-    """
-    Non-EMA VQ-VAE (codebook updated by gradients, no distributed all-reduce).
-    forward(z) -> quantized, loss, indices, perplexity
-
-    Args:
-        n_e:     number of codes
-        e_dim:   code dimension
-        beta:    commitment cost
-        use_cosine: use cosine similarity for assignment (recommended)
-        usage_reg:  KL(avg_probs || uniform) regularizer to mitigate collapse (0 to disable)
-    """
-    def __init__(
-        self,
-        n_e: int,
-        e_dim: int,
-        beta: float = 0.25,
-        use_cosine: bool = False,
-        usage_reg: float = 1e-1
-    ):
-        super().__init__()
-        self.n_e = n_e
-        self.e_dim = e_dim
-        self.beta = beta
-        self.use_cosine = use_cosine
-        self.usage_reg = usage_reg
-
-        self.embedding = nn.Embedding(n_e, e_dim)
-        nn.init.uniform_(self.embedding.weight, -1.0 / math.sqrt(e_dim), 1.0 / math.sqrt(e_dim))
-        # 非 EMA：保持 requires_grad=True，让优化器更新码本
-
-    def forward(self, z: torch.Tensor):
-        """
-        z: [B, N, D]
-        Returns:
-            quantized:  [B, N, D]
-            loss:       scalar
-            indices:    [B, N] (long)
-            perplexity: scalar
-        """
-        B, N, D = z.shape
-        z_flat = z.reshape(-1, D)  # [BN, D]
-
-        # 1) 选择最近码字
-        if self.use_cosine:
-            z_n = F.normalize(z_flat, dim=1)
-            e_n = F.normalize(self.embedding.weight, dim=1)
-            logits = z_n @ e_n.t()                      # [BN, K]
-            encoding_indices = torch.argmax(logits, dim=1)  # [BN]
-        else:
-            e_w = self.embedding.weight                 # [K, D]
-            d = (
-                z_flat.pow(2).sum(1, keepdim=True)
-                - 2.0 * (z_flat @ e_w.t())
-                + e_w.pow(2).sum(1).unsqueeze(0)
-            )                                           # [BN, K]
-            encoding_indices = torch.argmin(d, dim=1)   # [BN]
-
-        # 2) 量化 & one-hot 统计
-        quantized = self.embedding(encoding_indices).view(B, N, D)         # [B, N, D]
-        one_hot = F.one_hot(encoding_indices, num_classes=self.n_e).to(z.dtype)  # [BN, K]
-
-        # 3) 损失（码本通过梯度更新）
-        commit_loss = F.mse_loss(quantized.detach().float(), z.float())
-        codebook_loss = F.mse_loss(quantized.float(), z.detach().float())
-        loss = (codebook_loss + self.beta * commit_loss).to(z.dtype)
-
-        # 4) 使用度正则
-        if self.usage_reg > 0.0:
-            avg_probs = (one_hot.mean(dim=0)).clamp_min(1e-12)              # [K]
-            kl_uniform = (avg_probs * (avg_probs * self.n_e).log()).sum()   # KL(p||u)
-            loss = loss + self.usage_reg * kl_uniform.to(loss.dtype)
-
-        # 5) Straight-through
-        quantized = z + (quantized - z).detach()
-
-        # 6) Perplexity
-        avg_probs = (one_hot.mean(dim=0)).clamp_min(1e-12)
-        perplexity = torch.exp(-(avg_probs * avg_probs.log()).sum())
-
-        return quantized, loss, encoding_indices.view(B, N), perplexity
-
-
-class Emu3LatentActionTokenizer_EMU3_token_based(Emu3PreTrainedModel):
-    """
-    Latent Action VQ-VAE Tokenizer using Emu3 as the backbone.
-
-    Encoder:
-      - Input: concat(img_t, img_{t+1}) token IDs (provided as `encoder_input_ids`).
-      - Append N learnable queries; run through Emu3Model; take the last N outputs; project to VQ dim.
-      - Vector-quantize to get discrete latent action codes and quantized embeddings.
-
-    Decoder:
-      - Input: [embed(img_t) ; proj(quantized_latents) ; embed(img_{t+1})]
-      - Teacher-forcing NTP CE over img_{t+1} part only.
-
-    Loss:
-      - total = ce_weight * CE + commit_weight * VQ(commitment/codebook) loss
-    """
-
-    _tied_weights_keys = ["decoder.embed_tokens.weight", "lm_head.weight"]
-
-    def __init__(self, config, pretrain_vlm_path):
-        super().__init__(config)
-
-        # Separate backbone models for encoder and decoder, plus LM head for decoder outputs
-        # Control sharing via config.lat_share_backbone (default: False)
-        print("Loading encoder VLM for VQ Tokenizer...")
-        if "Emu3-Stage1" in pretrain_vlm_path:
-            enc_vlm_moe, enc_loading_info = Emu3ForCausalLM.from_pretrained(
-                pretrain_vlm_path,
-                attn_implementation="sdpa",
-                torch_dtype=self.config.torch_dtype,
-                output_loading_info=True,
-            )
-        else:
-            enc_vlm_moe, enc_loading_info = Emu3MoE.from_pretrained(
-                pretrain_vlm_path,
-                attn_implementation="sdpa",
-                torch_dtype=self.config.torch_dtype,
-                output_loading_info=True,
-            )
-        print("[ENC] Missing keys:", enc_loading_info.get("missing_keys"))
-        print("[ENC] Unexpected keys:", enc_loading_info.get("unexpected_keys"))
-        print("[ENC] Mismatched sizes:", enc_loading_info.get("mismatched_keys"))
-
-        print("Loading decoder VLM for VQ Tokenizer...")
-        if "Emu3-Stage1" in pretrain_vlm_path:
-            dec_vlm_moe, dec_loading_info = Emu3ForCausalLM.from_pretrained(
-                pretrain_vlm_path,
-                attn_implementation="sdpa",
-                torch_dtype=self.config.torch_dtype,
-                output_loading_info=True,
-                )
-        else:
-            dec_vlm_moe, dec_loading_info = Emu3MoE.from_pretrained(
-                pretrain_vlm_path,
-                attn_implementation="sdpa",
-                torch_dtype=self.config.torch_dtype,
-                output_loading_info=True,
-            )
-        print("[DEC] Missing keys:", dec_loading_info.get("missing_keys"))
-        print("[DEC] Unexpected keys:", dec_loading_info.get("unexpected_keys"))
-        print("[DEC] Mismatched sizes:", dec_loading_info.get("mismatched_keys"))
-
-        self.encoder = enc_vlm_moe.model
-        self.decoder = dec_vlm_moe.model
-
-        # Share a single embedding between enc/dec, and tie lm_head to it
-        self.decoder.embed_tokens = self.encoder.embed_tokens
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        self.lm_head.weight = self.encoder.embed_tokens.weight  # tie to shared embedding
-
-        # Hyperparameters (with safe defaults)
-        self.num_latent_tokens = int(getattr(config, "lat_num_tokens", 8))
-        self.vq_embed_dim = int(getattr(config, "lat_vq_embed_dim", 32))
-        self.vq_codebook_size = int(getattr(config, "lat_codebook_size", 128))
-        self.vq_beta = float(getattr(config, "lat_commitment_cost", 0.25))
-
-        self.loss_ce_weight = float(getattr(config, "lat_ce_weight", 1.0))
-        self.loss_commit_weight = float(getattr(config, "lat_commit_weight", 1.0))
-        self.ignore_index = int(getattr(config, "ignore_index", -100))
-
-        # Dynamic token special ids (begin/end of dynamic): wrap learnable queries and quantized latents
-        # Fallback to <boa>/<eoa> if not provided, to remain compatible
-        self.bod_token_id = int(getattr(config, "bod_token_id", 151842))
-        self.eod_token_id = int(getattr(config, "eod_token_id", 151843))
-        # Vision token id range for supervision filtering
-        self.bov_token_id = getattr(config, "bov_token_id", 151854)
-        self.eov_token_id = getattr(config, "eov_token_id", 184621)
-
-        # Learnable encoder queries (M-Former style)
-        self.encoder_queries = nn.Parameter(torch.randn(self.num_latent_tokens, config.hidden_size) * 0.02)
-
-        # Projections
-        self.encoder_proj = nn.Linear(config.hidden_size, self.vq_embed_dim)
-        self.decoder_proj = nn.Linear(self.vq_embed_dim, config.hidden_size)
-
-        # Vector Quantizer
-        self.vq = VectorQuantizer(self.vq_codebook_size, self.vq_embed_dim, beta=self.vq_beta)
-
-        # ===== Auxiliary action regularization head (optional conditioning on state) =====
-        # Control whether to use state(pre_action + cmd) as condition when predicting fut_action
-        self.action_dim = int(getattr(config, "action_dim", 3))
-        self.pre_action_frames = int(getattr(config, "pre_action_frames", 3))
-        self.aux_fut_action_len = int(getattr(config, "aux_fut_action_len", 2))
-        self.loss_action_reg_weight = float(getattr(config, "lat_action_reg_weight", 0.0))
-        self.lat_action_use_state = bool(getattr(config, "lat_action_use_state", False))
-
-        # Heads/components shared by both modes
-        if self.loss_action_reg_weight > 0.0:
-            if self.lat_action_use_state:
-                # Project pooled z_q to hidden size
-                self.action_decoder_proj = nn.Linear(self.vq_embed_dim, config.hidden_size)
-
-                # If using state, encode [pre_action, cmd] -> state_feat, then concat with z_q
-                state_input_dim = self.pre_action_frames * self.action_dim + 4  # 4 for cmd one-hot
-
-                self.state_projector = nn.Sequential(
-                    nn.Linear(state_input_dim, config.hidden_size),
-                    nn.SiLU(),
-                    nn.Linear(config.hidden_size, config.hidden_size),
-                )
-                self.aux_action_head = nn.Sequential(
-                    nn.Linear(2 * config.hidden_size, config.hidden_size),
-                    nn.SiLU(),
-                    nn.Linear(config.hidden_size, self.aux_fut_action_len * self.action_dim),
-                )
-            else:
-                self.aux_action_head_nostate = nn.Sequential(
-                    nn.Linear(self.vq_embed_dim * self.num_latent_tokens, config.hidden_size),
-                    nn.SiLU(),
-                    nn.Linear(config.hidden_size, self.aux_fut_action_len * self.action_dim),
-                )
-
-        # Initialize weights
-        self.post_init()
-
-    def get_input_embeddings(self):
-        # Default to decoder embeddings for HF interfaces
-        return self.decoder.embed_tokens
-
-    def set_input_embeddings(self, value):
-        # Set decoder embeddings by default
-        self.decoder.embed_tokens = value
-
-    def get_output_embeddings(self):
-        return self.lm_head
-
-    def set_output_embeddings(self, new_embeddings):
-        self.lm_head = new_embeddings
-
-    def tie_weights(self):
-        # 1) 先确保解码器 embedding 和编码器 embedding 共用同一 Parameter
-        if hasattr(self, "encoder") and hasattr(self, "decoder"):
-            if hasattr(self.encoder, "embed_tokens") and hasattr(self.decoder, "embed_tokens"):
-                self.decoder.embed_tokens.weight = self.encoder.embed_tokens.weight
-        inp = self.get_input_embeddings()
-        out = self.get_output_embeddings()
-        if out is not None and inp is not None:
-            out.weight = inp.weight
-
-    @add_start_docstrings_to_model_forward("Emu3LatentActionTokenizer forward")
-    @replace_return_docstrings(output_type=CausalLMOutputWithPast, config_class="Emu3Config")
-    def forward(
-            self,
-            input_ids: Optional[torch.LongTensor] = None,
-            # Encoder inputs (concat of img_t and img_{t+1})
-            encoder_input_ids: Optional[torch.LongTensor] = None,
-            encoder_attention_mask: Optional[torch.Tensor] = None,
-            # Separate streams for decoding
-            img_cur_input_ids: Optional[torch.LongTensor] = None,
-            img_fut_input_ids: Optional[torch.LongTensor] = None,
-            fut_action = None,
-            pre_action = None,
-            cmd = None,
-            # Generic
-            attention_mask: Optional[torch.Tensor] = None,  # unused
-            position_ids: Optional[torch.LongTensor] = None,
-            past_key_values: Optional[List[torch.FloatTensor]] = None,
-            inputs_embeds: Optional[torch.FloatTensor] = None,
-            dynamic_window: Optional[torch.Tensor] = None,
-            labels: Optional[torch.LongTensor] = None,  # unused; we build labels internally
-            use_cache: Optional[bool] = None,
-            output_attentions: Optional[bool] = None,
-            output_hidden_states: Optional[bool] = None,
-            return_dict: Optional[bool] = None,
-            **kwargs,
-    ) -> Union[Tuple, CausalLMOutputWithPast]:
-        r"""
-        Returns:
-            CausalLMOutputWithPast with fields:
-              - loss: total loss (commit + CE)
-              - logits: decoder logits (optional for inspection)
-        """
-        return_dict = True if return_dict is None else return_dict
-
-        # Decoder-only generate path (support HF generate with inputs_embeds + dynamic_window)
-        decode_only = kwargs.pop("decode_only", False)
-        # allow override from kwargs to keep backward-compat
-        if dynamic_window is None:
-            dynamic_window = kwargs.get("dynamic_window", None)
-        if (inputs_embeds is not None and encoder_input_ids is None and img_fut_input_ids is None and img_cur_input_ids is None) or decode_only:
-            # First step uses inputs_embeds (prefix), later steps only pass input_ids
-            # import pdb;pdb.set_trace()
-            is_first = inputs_embeds is not None
-            attn = attention_mask
-            if is_first and attn is None:
-                attn = torch.ones(inputs_embeds.size(0), inputs_embeds.size(1), dtype=torch.long, device=inputs_embeds.device)
-            dec_out = self.decoder(
-                input_ids=None if is_first else input_ids,
-                attention_mask=attn,  # None is fine for later steps
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                inputs_embeds=inputs_embeds if is_first else None,
-                use_cache=True if use_cache is None else use_cache,
-                output_attentions=output_attentions if output_attentions is not None else False,
-                output_hidden_states=output_hidden_states if output_hidden_states is not None else False,
-                return_dict=True,
-                dynamic_window=dynamic_window if is_first else None,
-            )
-            logits = self.lm_head(dec_out.last_hidden_state)
-            # import pdb;pdb.set_trace()
-            return CausalLMOutputWithPast(
-                loss=None,
-                logits=logits,
-                past_key_values=dec_out.past_key_values,
-                hidden_states=dec_out.hidden_states,
-                attentions=dec_out.attentions,
-            )
-
-        if encoder_input_ids is None or img_fut_input_ids is None or img_cur_input_ids is None:
-            raise ValueError("encoder_input_ids, img_fut_input_ids and img_cur_input_ids are required.")
-
-        B = encoder_input_ids.size(0)
-        device = encoder_input_ids.device
-
-        # ----------------------
-        # Encoder with queries wrapped by <bod>/<eod>
-        # ----------------------
-        enc_embeds = self.encoder.embed_tokens(encoder_input_ids)  # [B, S_enc, H]
-        query = self.encoder_queries.unsqueeze(0).expand(B, -1, -1)  # [B, N, H]
-
-        bod_ids = torch.full((B, 1), self.bod_token_id, dtype=torch.long, device=device)
-        eod_ids = torch.full((B, 1), self.eod_token_id, dtype=torch.long, device=device)
-        bod_emb = self.encoder.embed_tokens(bod_ids)  # [B, 1, H]
-        eod_emb = self.encoder.embed_tokens(eod_ids)  # [B, 1, H]
-
-        enc_inputs = torch.cat([enc_embeds, bod_emb, query, eod_emb], dim=1)  # [B, S_enc + 1 + N + 1, H]
-
-        if encoder_attention_mask is None:
-            add_len = 1 + self.num_latent_tokens + 1
-            enc_attn = torch.ones(B, enc_embeds.size(1) + add_len, device=device, dtype=torch.long)
-        else:
-            ones_extra = torch.ones(B, 1 + self.num_latent_tokens + 1, device=device, dtype=encoder_attention_mask.dtype)
-            enc_attn = torch.cat([encoder_attention_mask, ones_extra], dim=1)
-
-        # Compute tailored dynamic window for encoder: [bod_idx, eod_idx)
-        bod_idx_enc = enc_embeds.size(1)
-        eod_idx_enc = bod_idx_enc + 1 + self.num_latent_tokens
-        dyn_win_enc = torch.tensor([bod_idx_enc, eod_idx_enc], device=device, dtype=torch.long).view(1, 2).expand(B, -1)
-
-        enc_outputs = self.encoder(
-            input_ids=None,
-            attention_mask=enc_attn,
-            position_ids=None,
-            past_key_values=None,
-            inputs_embeds=enc_inputs,
-            dynamic_window=dyn_win_enc,
-            use_cache=False,
-            output_attentions=False,
-            output_hidden_states=False,
-            return_dict=True,
-        )
-
-        h_enc = enc_outputs.last_hidden_state  # [B, S_enc + 1 + N + 1, H]
-        # Extract only the interior dynamic tokens (exclude <bod>/<eod>)
-        h_queries = h_enc[:, bod_idx_enc + 1: eod_idx_enc, :]  # [B, N, H]
-        z = self.encoder_proj(h_queries)  # [B, N, D_vq]
-
-        # VQ
-        z_q, vq_loss, codes, perplexity = self.vq(z)
-        # Track active code usage within the batch (number of unique code indices)
-        vq_active_code_num = int(torch.unique(codes).numel())
-
-        # ----------------------
-        # Aux head: predict future action from z_q + state(pre_action, cmd)
-        # ----------------------
-        aux_action_loss = None
-        if fut_action is not None and self.loss_action_reg_weight > 0.0:
-            B_feat = B
-            if self.lat_action_use_state:
-                # Pool z_q over latent tokens
-                zq_pooled = z_q.mean(dim=1)  # [B, D_vq]
-                # Build state feature similar to Emu3QFormer
-                state_in = torch.cat([pre_action.view(B_feat, -1), cmd], dim=1)
-                state_in = state_in.to(dtype=self.config.torch_dtype, device=device)
-                state_feat = self.state_projector(state_in)  # [B, H]
-                # Project pooled z_q to hidden size and concat with state
-                zq_proj = self.action_decoder_proj(zq_pooled)  # [B, H]
-                aux_in = torch.cat([state_feat, zq_proj], dim=-1)  # [B, 2H]
-                aux_pred = self.aux_action_head(aux_in)           # [B, L*f]
-            else:
-                # No-state mode: directly regress from pooled z_q
-                # 展开z_q
-                zq_flat = z_q.view(B_feat, -1)  # [B, N*D_vq]
-                aux_pred = self.aux_action_head_nostate(zq_flat)  # [B, L*f]
-
-            if aux_pred is not None:
-                target = fut_action.view(B_feat, -1).to(aux_pred.dtype).to(device)
-                aux_action_loss = F.mse_loss(aux_pred, target)
-
-        # ----------------------
-        # Decoder with latents wrapped by <bod>/<eod>
-        # order: <cur> <bod><VQ><eod> <fut>
-        # ----------------------
-        fut_emb = self.decoder.embed_tokens(img_fut_input_ids)    # [B, Fut_len, H] (future t+1)
-        cur_emb = self.decoder.embed_tokens(img_cur_input_ids)    # [B, CUR_len, H] (current t)
-        lat_emb = self.decoder_proj(z_q)                           # [B, N, H]
-
-        bod_ids_dec = torch.full((B, 1), self.bod_token_id, dtype=torch.long, device=device)
-        eod_ids_dec = torch.full((B, 1), self.eod_token_id, dtype=torch.long, device=device)
-        bod_emb_dec = self.decoder.embed_tokens(bod_ids_dec)  # [B, 1, H]
-        eod_emb_dec = self.decoder.embed_tokens(eod_ids_dec)  # [B, 1, H]
-
-        dec_inputs = torch.cat([cur_emb, bod_emb_dec, lat_emb, eod_emb_dec, fut_emb], dim=1)  # [B, CUR+1+N+1+T, H]
-        L = dec_inputs.size(1)
-        dec_attn = torch.ones(B, L, device=device, dtype=torch.long)
-
-        # Compute tailored dynamic window for decoder: [bod_idx, eod_idx)
-        bod_idx_dec = cur_emb.size(1)
-        eod_idx_dec = bod_idx_dec + 1 + self.num_latent_tokens
-        dyn_win_dec = torch.tensor([bod_idx_dec, eod_idx_dec], device=device, dtype=torch.long).view(1, 2).expand(B, -1)
-
-        dec_outputs = self.decoder(
-            input_ids=None,
-            attention_mask=dec_attn,
-            position_ids=None,
-            past_key_values=None,
-            inputs_embeds=dec_inputs,
-            dynamic_window=dyn_win_dec,
-            use_cache=False,
-            output_attentions=False,
-            output_hidden_states=False,
-            return_dict=True,
-        )
-
-        hidden = dec_outputs.last_hidden_state  # [B, L, H]
-        logits = self.lm_head(hidden)  # [B, L, V]
-
-        # Build TF labels: supervise only the future (t) segment
-        CUR_len = img_cur_input_ids.size(1)
-        Nq = self.num_latent_tokens
-        Fut_len = img_fut_input_ids.size(1)
-        labels_full = torch.full((B, L), fill_value=self.ignore_index, device=device, dtype=torch.long)
-        start = CUR_len + 1 + Nq + 1
-        labels_full[:, start: start + Fut_len] = img_fut_input_ids
-        # Only supervise visual tokens within [bov, eov] if configured
-        if (self.bov_token_id is not None) and (self.eov_token_id is not None):
-            vision_mask = (labels_full >= int(self.bov_token_id)) & (labels_full <= int(self.eov_token_id))
-            labels_full = torch.where(vision_mask, labels_full, torch.full_like(labels_full, self.ignore_index))
-
-        # Shift for next-token prediction
-        loss_fct = CrossEntropyLoss(ignore_index=self.ignore_index)
-        logits_next = logits[:, :-1, :].contiguous().view(-1, logits.size(-1))
-        labels_next = labels_full[:, 1:].contiguous().view(-1)
-        ce_loss = loss_fct(logits_next, labels_next)
-
-        total_loss = self.loss_ce_weight * ce_loss + self.loss_commit_weight * vq_loss
-        if aux_action_loss is not None:
-            total_loss = total_loss + self.loss_action_reg_weight * aux_action_loss
-
-        # Expose scalar logs for Trainer averaging/logging
-        try:
-            self._last_logs = {
-                "total_loss": float(total_loss.detach().cpu()),
-                "ce_loss": float(ce_loss.detach().cpu()),
-                "vq_loss": float(vq_loss.detach().cpu()),
-                "vq_perplexity": float(perplexity.detach().cpu()) if isinstance(perplexity, torch.Tensor) else float(perplexity),
-                **({"vq_active_code_num": float(vq_active_code_num)} if vq_active_code_num is not None else {}),
-                **({"aux_action_loss": float(aux_action_loss.detach().cpu())} if aux_action_loss is not None else {}),
-            }
-        except Exception:
-            self._last_logs = {
-                "total_loss": total_loss.detach().item() if isinstance(total_loss, torch.Tensor) else float(total_loss),
-                "ce_loss": ce_loss.detach().item() if isinstance(ce_loss, torch.Tensor) else float(ce_loss),
-                "vq_loss": vq_loss.detach().item() if isinstance(vq_loss, torch.Tensor) else float(vq_loss),
-                "vq_perplexity": perplexity.detach().item() if isinstance(perplexity, torch.Tensor) else float(perplexity),
-                **({"vq_active_code_num": float(vq_active_code_num)} if vq_active_code_num is not None else {}),
-                **({"aux_action_loss": aux_action_loss.detach().item()} if isinstance(aux_action_loss, torch.Tensor) else {}),
-            }
-
-        if not return_dict:
-            return total_loss, logits
-
-        return CausalLMOutputWithPast(loss=total_loss, logits=logits, past_key_values=None)
-
-    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, attention_mask=None, inputs_embeds=None, **kwargs):
-        """Enable HF generate() by forwarding decoder args and dynamic_window.
-        We only support decoder-only generation: provide prefix via inputs_embeds.
-        """
-        # import pdb;pdb.set_trace()
-        is_first_step = len(past_key_values) == 0
-        if is_first_step:
-            # First step consumes the full prefix via inputs_embeds; keep dynamic_window
-            return {
-                "input_ids": None,
-                "attention_mask": None,
-                "inputs_embeds": inputs_embeds,
-                "past_key_values": past_key_values,
-                "decode_only": True,
-                "dynamic_window": kwargs.get("dynamic_window", None),
-                "use_cache": True,
-            }
-        else:
-            # Subsequent steps: let HF embed the newly generated token; do not resend inputs_embeds
-            # ensure we pass exactly the last generated token (shape [B,1])
-            if input_ids is None:
-                raise ValueError("Empty input_ids at generation step; should not happen")
-            elif input_ids.shape[1] == 0:
-                raise ValueError("Empty input_ids at generation step; should not happen")
-            else:
-                step_ids = input_ids[:, -1:]
-            return {
-                "input_ids": step_ids,
-                "attention_mask": attention_mask,
-                "inputs_embeds": None,
-                "past_key_values": past_key_values,
-                "decode_only": True,
-                "dynamic_window": None,
-                "use_cache": True,
-            }
-
-# ==============================
-# Raw-Image-based Latent Action Tokenizer (VQ-VAE)
-# ==============================
 class LATVectorQuantizer(nn.Module):
     """
     Vector-quantizer with usage tracking and periodic code restart.
@@ -5059,8 +4659,6 @@ class LATVectorQuantizer(nn.Module):
 class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
     _keys_to_ignore_on_save = [
         "loss_fn_lpips", "loss_fn_lpips.*",
-        "dino_model", "dino_model.*", "_dino_model", "_dino_model.*",
-        "dino_processor", "_dino_processor", "dino_processor.*", "_dino_processor.*",
     ]
     """
     Raw-image-based latent action VQ-VAE Tokenizer.
@@ -5076,12 +4674,13 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
     Loss is intentionally left blank as requested.
     """
 
-    def __init__(self, config: Emu3Config):
+    def __init__(self, config: Emu3Config, is_eval = False):
         super().__init__(config)
         self.config = config
+        self.is_eval = is_eval
 
         hidden = config.hidden_size
-        self.encoder_stride = int(getattr(config, "encoder_stride", 14))
+        self.encoder_stride = int(getattr(config, "encoder_stride", 16))
         self.num_channels = int(getattr(config, "num_channels", 3))
 
         self.num_latent_tokens = int(getattr(config, "lat_num_tokens", 8))
@@ -5095,34 +4694,6 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
         self.commit_loss_w = float(getattr(config, "commit_loss_w", 1.0))
         self.recon_loss_w = float(getattr(config, "recon_loss_w", 1.0))
         self.perceptual_loss_w = float(getattr(config, "perceptual_loss_w", 1.0))
-
-        # No additional position embeddings or register tokens
-
-        # ==== Optional: HF Dinov2 (ViT-L/14, no-registers) for encoder patchify ====
-        self.use_dino_encoder = bool(getattr(config, "use_dinov2", True))
-        if self.use_dino_encoder:
-            local_path = getattr(config, "dinov2_local_path", "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/pretrained_models/dinov2")
-            try:
-                if local_path is not None:
-                    proc = AutoImageProcessor.from_pretrained(local_path, local_files_only=True)
-                    model = AutoModel.from_pretrained(local_path, local_files_only=True).eval()
-                    for p in model.parameters():
-                        p.requires_grad_(False)
-                    # 不注册到子模块：放到“私有”属性里
-                    object.__setattr__(self, "_dino_processor", proc)
-                    object.__setattr__(self, "_dino_model", model)
-                else:
-                    raise ValueError
-            except Exception as e:
-                logger.error(f"Failed to load HF Dinov2: {e}")
-                raise ValueError
-            # Align stride with model's patch size
-            patch_sz = int(getattr(self._dino_model.config, "patch_size", 14))
-            if self.encoder_stride != patch_sz:
-                logger.warning(f"use_dinov2=True but encoder_stride({self.encoder_stride}) != Dinov2 patch_size({patch_sz}); overriding.")
-                self.encoder_stride = patch_sz
-            dino_dim = int(getattr(self._dino_model.config, "hidden_size", 1024))
-            self.dino_to_hidden = nn.Identity() if dino_dim == hidden else nn.Linear(dino_dim, hidden, bias=False)
 
         # Aux head for future action prediction (no state)
         self.action_dim = int(getattr(config, "action_dim", 3))
@@ -5145,24 +4716,24 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
                 )
 
         # LPIPS loss for reconstruction — keep it UNREGISTERED
-        lpips_model = lpips.LPIPS(net='vgg').eval()
-        for p in lpips_model.parameters():
-            p.requires_grad_(False)
+        if not self.is_eval:
+            lpips_model = lpips.LPIPS(net='vgg').eval()
+            for p in lpips_model.parameters():
+                p.requires_grad_(False)
 
-        object.__setattr__(self, "_lpips", lpips_model)  # not registered as a submodule
+            object.__setattr__(self, "_lpips", lpips_model)  # not registered as a submodule
 
         # Gradient checkpointing flag for HF Trainer
         self.gradient_checkpointing = False
 
         # Patchify raw pixels -> tokens [B, L, D]
         # Use separate modules for encoder and decoder patch embeddings.
-        if not self.use_dino_encoder:
-            self.encoder_patch_embed = nn.Conv2d(
-                in_channels=self.num_channels,
-                out_channels=hidden,
-                kernel_size=self.encoder_stride,
-                stride=self.encoder_stride,
-            )
+        self.encoder_patch_embed = nn.Conv2d(
+            in_channels=self.num_channels,
+            out_channels=hidden,
+            kernel_size=self.encoder_stride,
+            stride=self.encoder_stride,
+        )
         self.decoder_patch_embed = nn.Conv2d(
             in_channels=self.num_channels,
             out_channels=hidden,
@@ -5223,53 +4794,10 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
                 nn.init.zeros_(self.pixel_decoder[0].bias)
 
     def _patchify(self, pixel_values: torch.Tensor, patch_module: nn.Module) -> Tuple[torch.Tensor, int, int]:
-        # Map to [0,1], pad to stride multiple; let HF processor normalize
-        x = pixel_values
-        if x.dtype != torch.float32:
-            x = x.float()
-        # Map [-1, 1] to [0, 1]
-        x = (x * 0.5 + 0.5).clamp(0.0, 1.0)
-        x, pad_hw = self._pad_to_multiple(x, self.encoder_stride)
-        proc = getattr(self, "_dino_processor")
-        pixel_vals = proc(images=list(x), return_tensors="pt", do_resize=False, do_center_crop=False, do_rescale=False)["pixel_values"]
-        pixel_vals = pixel_vals.to(x.device).to(torch.float32)
-        feat = patch_module(pixel_vals)  # [B, D, H_p, W_p]
+        feat = patch_module(pixel_values)  # [B, D, H_p, W_p]
         B, D, H_p, W_p = feat.shape
         tokens = feat.flatten(2).transpose(1, 2)  # [B, L, D]
         return tokens, H_p, W_p
-
-    def _pad_to_multiple(self, x: torch.Tensor, multiple: int) -> Tuple[torch.Tensor, Tuple[int, int]]:
-        # Right/bottom replicate-pad to the next multiple of size
-        B, C, H, W = x.shape # (B, 3, H=144, W=256)
-        pad_h = (multiple - (H % multiple)) % multiple # 10
-        pad_w = (multiple - (W % multiple)) % multiple # 10
-        if pad_h or pad_w:
-            x = F.pad(x, (0, pad_w, 0, pad_h), mode="replicate") # (B, 3, H+pad_h, W+pad_w) = (B, 3, 154, 266)
-        return x, (pad_h, pad_w)
-
-    @torch.no_grad()
-    def _dino_patchify(self, pixel_values: torch.Tensor) -> Tuple[torch.Tensor, int, int, Tuple[int, int]]:
-        # Map to [0,1], pad to stride multiple; let HF processor normalize
-        x = pixel_values
-        if x.dtype != torch.float32:
-            x = x.float()
-        # Map [-1, 1] to [0, 1]
-        x = (x * 0.5 + 0.5).clamp(0.0, 1.0)
-        x, pad_hw = self._pad_to_multiple(x, self.encoder_stride)
-
-        proc = getattr(self, "_dino_processor")
-        pixel_vals = proc(images=list(x), return_tensors="pt", do_resize=False, do_center_crop=False, do_rescale=False)["pixel_values"]
-        pixel_vals = pixel_vals.to(x.device).to(torch.float32)
-
-        dino = getattr(self, "_dino_model").to(pixel_vals.device)
-        out = dino(pixel_values=pixel_vals)
-        seq = out.last_hidden_state  # [B, 1+L, D]
-        patch_tokens = seq[:, 1:, :] # [B, L, D]
-        H_p = x.shape[-2] // self.encoder_stride
-        W_p = x.shape[-1] // self.encoder_stride
-        assert patch_tokens.shape[1] == H_p * W_p, "Dinov2 seq length mismatch with H_p*W_p"
-        tokens = self.dino_to_hidden(patch_tokens).to(self.encoder_queries.dtype)  # [B, L, hidden]
-        return tokens, H_p, W_p, pad_hw
 
     def _run_transformer(self, x: torch.Tensor, layers: nn.ModuleList) -> torch.Tensor:
         # x: [B, S, D]
@@ -5319,14 +4847,10 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
             CausalLMOutputWithPast with fields:
               - loss: total loss
         """
-        # 1) Patchify both frames for encoder (optionally via DINOv2)
+        # 1) Patchify both frames for encoder
         H_orig, W_orig = img_fut_raw.shape[-2:]
-        if getattr(self, "use_dino_encoder", False):
-            cur_tokens_enc, H_p, W_p, pad_hw_1 = self._dino_patchify(img_cur_raw)
-            fut_tokens_enc, H2, W2, pad_hw_2 = self._dino_patchify(img_fut_raw)
-        else:
-            cur_tokens_enc, H_p, W_p = self._patchify(img_cur_raw, self.encoder_patch_embed)
-            fut_tokens_enc, H2, W2 = self._patchify(img_fut_raw, self.encoder_patch_embed)
+        cur_tokens_enc, H_p, W_p = self._patchify(img_cur_raw, self.encoder_patch_embed)
+        fut_tokens_enc, H2, W2 = self._patchify(img_fut_raw, self.encoder_patch_embed)
         if (H_p != H2) or (W_p != W2):
             raise ValueError("img_cur_raw and img_fut_raw produce different patch grids")
         B, L, D = cur_tokens_enc.shape
@@ -5371,9 +4895,7 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
 
         # 7) Unpatchify via Conv1x1 + PixelShuffle
         feat_2d = dec_out.transpose(1, 2).reshape(B, D, H_p, W_p)        # [B, D, H_p, W_p]
-        recons_pad = self.pixel_decoder(feat_2d)                          # [B, C, H_pad, W_pad]
-        # Crop back to original size in case padding was applied
-        recons = recons_pad[..., :H_orig, :W_orig].contiguous()           # [B, C, H, W]
+        recons = self.pixel_decoder(feat_2d)                          # [B, C, H_pad, W_pad]
 
         # Losses
         recon_loss = F.mse_loss(recons, img_fut_raw)
@@ -5461,6 +4983,12 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
         print("Unexpected keys in VLM:", loading_info["unexpected_keys"])  # 可见即可
         print("Mismatched sizes in VLM:", loading_info.get("mismatched_keys", "N/A"))  # 可见即可
 
+        # 冻结的 LAT（raw-image-based），用于生成 GT VQ token（无梯度）
+        self.lat_tokenizer = Emu3LatentActionTokenizer_raw_image_based.from_pretrained(pretrain_lat_path, is_eval=True).eval()
+        for p in self.lat_tokenizer.parameters():
+            p.requires_grad = False
+        self.num_latent_tokens = int(self.lat_tokenizer.num_latent_tokens)
+
         # Action Expert（权重与 VLM 共享词嵌入）
         self.action_expert = Emu3Model(self.action_config)
         self.action_expert.embed_tokens = self.vlm.model.embed_tokens
@@ -5492,7 +5020,7 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
             nn.Linear(self.action_config.hidden_size, self.action_config.hidden_size),
         )
 
-        # 共享层封装，�?forward_with_cache 使用（保持你现有实现�?
+        # 共享层封装，forward_with_cache 使用
         self.shared_layers = [
             Emu3Pi0SharedLayer(vlm_layer, action_layer)
             for vlm_layer, action_layer in zip(self.vlm.model.layers, self.action_expert.layers)
@@ -5508,15 +5036,8 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
         self.use_weight = True
         self.vision_loss_weight = 0.5
 
-        # Gradient Checkpointing 开关（默认关闭�?
+        # Gradient Checkpointing 开关（默认关闭）
         self.gradient_checkpointing = False
-
-        # 冻结的 LAT（raw-image-based），用于生成 GT VQ token（无梯度）
-        self.lat_tokenizer = None
-        self.lat_tokenizer = Emu3LatentActionTokenizer_raw_image_based.from_pretrained(pretrain_lat_path).eval()
-        for p in self.lat_tokenizer.parameters():
-            p.requires_grad = False
-        self.num_latent_tokens = int(self.lat_tokenizer.num_latent_tokens)
 
         self.post_init()
 
@@ -5529,12 +5050,7 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
         super().gradient_checkpointing_disable()
         self.gradient_checkpointing = False
 
-    def _set_gradient_checkpointing(self, module, value=False):
-        # Let HF set the flag on our encoder/decoder layers to satisfy checks
-        if isinstance(module, Emu3EncoderLayer):
-            setattr(module, "gradient_checkpointing", value)
-
-    @add_start_docstrings_to_model_forward("Emu3AutoRegressive forward")
+    @add_start_docstrings_to_model_forward("Emu3AutoRegressiveDynamicToken forward")
     @replace_return_docstrings(output_type=CausalLMOutputWithPast, config_class="Emu3Config")
     def forward(
             self,
@@ -5603,12 +5119,8 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
             if self.lat_tokenizer is None:
                 raise ValueError("lat_pretrained_path must be set in config to enable dynamic VQ prefix.")
             with torch.no_grad():
-                if getattr(self.lat_tokenizer, "use_dino_encoder", False):
-                    cur_tokens_enc, H_p, W_p, _ = self.lat_tokenizer._dino_patchify(img_cur_raw)
-                    fut_tokens_enc, H2, W2, _ = self.lat_tokenizer._dino_patchify(img_fut_raw)
-                else:
-                    cur_tokens_enc, H_p, W_p = self.lat_tokenizer._patchify(img_cur_raw, self.lat_tokenizer.encoder_patch_embed)
-                    fut_tokens_enc, H2, W2 = self.lat_tokenizer._patchify(img_fut_raw, self.lat_tokenizer.encoder_patch_embed)
+                cur_tokens_enc, H_p, W_p = self.lat_tokenizer._patchify(img_cur_raw, self.lat_tokenizer.encoder_patch_embed)
+                fut_tokens_enc, H2, W2 = self.lat_tokenizer._patchify(img_fut_raw, self.lat_tokenizer.encoder_patch_embed)
                 if (H_p != H2) or (W_p != W2):
                     raise ValueError("LAT encoder patch grids mismatch between current and future frames")
                 Q = int(self.lat_tokenizer.num_latent_tokens)
@@ -5619,7 +5131,7 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
                 enc_q_lat = enc_out_lat[:, 2 * L_lat: 2 * L_lat + Q, :]
                 z_lat = self.lat_tokenizer.vq_down_resampler(enc_q_lat)
                 _, dynamic_token, _ = self.lat_tokenizer.vector_quantizer(z_lat)  # [B,Q]
-                dynamic_token = dynamic_token.detach()
+                dynamic_token = dynamic_token.detach()  # [B,Q]
 
             # 2) 将 VQ indices 映射到词表（位于 action token 段之前）
             pad_id = getattr(self.vlm_config, "pad_token_id", getattr(self.config, "pad_token_id", 151643))
@@ -5653,8 +5165,8 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
 
             # 有效掩码（不含 state token，prefix+action）
             pad_id = getattr(self.vlm_config, "pad_token_id", getattr(self.config, "pad_token_id", 151643))
-            action_valid_mask_no_state = (new_input_ids != pad_id)
-            action_valid_mask_with_state = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=device), action_valid_mask_no_state], dim=1)
+            action_valid_mask_no_state = (new_input_ids != pad_id) # [B, Q+T]
+            action_valid_mask_with_state = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=device), action_valid_mask_no_state], dim=1) # [B, 1+Q+T]
 
             combined_attention_mask_4d = Emu3Pi0.create_causal_style_attention_mask(
                 S,
@@ -5694,7 +5206,7 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
 
             # logits & loss (ignore state token)
             h_final = self.action_expert.norm(current_action_h)
-            logits = self.action_lm_head(h_final)
+            logits = self.action_lm_head(h_final) # [B,1+Q+T,H_a]
 
             # 仅计算 action 段的 NTP（跳过 VQ 前缀；去掉最后一个位置）
             q = self.num_latent_tokens
@@ -5718,27 +5230,20 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
             if (vlm_k_rope_cache is None) or (vlm_v_cache is None) or (vlm_seq_len is None):
                 if vlm_input_ids is None:
                     raise ValueError("缺少 VLM 上下文：请提供 vlm_input_ids 及其 mask")
-                no_grad = not self.training
                 vlm_k_rope_cache, vlm_v_cache, vlm_seq_len = self._precompute_vlm_kv(
                     vlm_input_ids=vlm_input_ids,
                     vlm_attention_mask=vlm_attention_mask,
                     vlm_position_ids=vlm_position_ids,
-                    no_grad=no_grad,
+                    no_grad=True,
                 )
 
             device = input_ids.device
             B = input_ids.shape[0]
 
             # --- 动态 VQ 前缀（冻结 LAT，无梯度） ---
-            if self.lat_tokenizer is None:
-                raise ValueError("lat_pretrained_path must be设置到 config 才能在推理时使用动态 VQ 前缀")
             with torch.no_grad():
-                if getattr(self.lat_tokenizer, "use_dino_encoder", False):
-                    cur_tokens_enc, H_p, W_p, _ = self.lat_tokenizer._dino_patchify(img_cur_raw)
-                    fut_tokens_enc, H2, W2, _ = self.lat_tokenizer._dino_patchify(img_fut_raw)
-                else:
-                    cur_tokens_enc, H_p, W_p = self.lat_tokenizer._patchify(img_cur_raw, self.lat_tokenizer.encoder_patch_embed)
-                    fut_tokens_enc, H2, W2 = self.lat_tokenizer._patchify(img_fut_raw, self.lat_tokenizer.encoder_patch_embed)
+                cur_tokens_enc, H_p, W_p = self.lat_tokenizer._patchify(img_cur_raw, self.lat_tokenizer.encoder_patch_embed)
+                fut_tokens_enc, H2, W2 = self.lat_tokenizer._patchify(img_fut_raw, self.lat_tokenizer.encoder_patch_embed)
                 if (H_p != H2) or (W_p != W2):
                     raise ValueError("LAT encoder patch grids mismatch between current and future frames")
                 Q = int(self.num_latent_tokens)
@@ -5805,11 +5310,20 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
             h = self.action_expert.norm(h)
             logits = self.action_lm_head(h)  # [B,1+Q+T,V]
 
-            if not return_dict:
-                return logits, None, None, None
-            return CausalLMOutputWithPast(loss=None, logits=logits, past_key_values=None)
+            loss = None
+            if labels is not None:
+                # 仅计算 action 段的 NTP（跳过 VQ 前缀；去掉最后一个位置）
+                q = self.num_latent_tokens
+                logits_for_loss = logits[:, q:-1, :].contiguous()  # [B, T, V]
+                targets = labels.contiguous()                      # [B, T]
+                loss_fct = CrossEntropyLoss(ignore_index=-100)
+                loss = loss_fct(logits_for_loss.view(-1, logits_for_loss.size(-1)),targets.view(-1))
 
-    # ---- HF .generate() 会先调这个方法打包额外参数（只在首步构建 VLM 缓存�?---
+            if not return_dict:
+                return logits, None, None, loss
+            return CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=None)
+
+    # ---- HF .generate() 会先调这个方法打包额外参数（只在首步构建 VLM 缓存)---
     def prepare_inputs_for_generation(
             self,
             input_ids,
@@ -5835,7 +5349,7 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
             kwargs["vlm_k_rope_cache"] = k_cache
             kwargs["vlm_v_cache"] = v_cache
             kwargs["vlm_seq_len"] = vlm_seq_len
-        # 我们不使�?past_key_values（Action 侧每步重算，已足够快�?
+        # 我们不使用past_key_values（Action 侧每步重算，已足够快）
         return {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
@@ -5850,10 +5364,9 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
 
     @staticmethod
     def _reorder_cache(past_key_values, beam_idx):
-        # 未使�?past；为兼容 BeamSearch 接口，返回原�?
         return past_key_values
 
-    # ---- 便捷封装：直接生成动作序列（逐样�?EOS 停止�?---
+    # ---- 便捷封装：直接生成动作序列 ---
     @torch.no_grad()
     def generate_actions(
             self,
@@ -5862,6 +5375,8 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
             vlm_position_ids: Optional[torch.LongTensor] = None,
             pre_action: Optional[torch.Tensor] = None,
             cmd: Optional[torch.Tensor] = None,
+            img_cur_raw = None,
+            img_fut_raw = None,
             max_new_tokens: int = 10,
             do_sample: bool = True,
             top_p: float = 1.0,
@@ -5878,7 +5393,7 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
         B = vlm_input_ids.size(0)
         bos = torch.full((B, 1), self.boa_token_id, dtype=torch.long, device=device)
 
-        # Fast-path：无梯度缓存（可复用传入缓存�?
+        # Fast-path：无梯度缓存（可复用传入缓存）
         if vlm_k_rope_cache is None or vlm_v_cache is None or vlm_seq_len is None:
             k_cache, v_cache, vlm_seq_len = self._precompute_vlm_kv(
                 vlm_input_ids=vlm_input_ids,
@@ -5908,6 +5423,8 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
             vlm_position_ids=vlm_position_ids,
             pre_action=pre_action,
             cmd=cmd,
+            img_cur_raw=img_cur_raw,
+            img_fut_raw=img_fut_raw,
             vlm_k_rope_cache=k_cache,
             vlm_v_cache=v_cache,
             vlm_seq_len=vlm_seq_len,
@@ -5933,7 +5450,6 @@ class Emu3AutoRegressiveDynamicToken(Emu3PreTrainedModel):
         with ctx:
             device = vlm_input_ids.device
             B, S = vlm_input_ids.shape
-            # 词嵌�?
             h = self.vlm.model.embed_tokens(vlm_input_ids)  # [B,S,E]
 
             if vlm_position_ids is None:

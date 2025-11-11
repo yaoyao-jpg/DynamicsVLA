@@ -45,12 +45,8 @@ def infer_one(model: Emu3LatentActionTokenizer_raw_image_based,
     img_fut_raw = sample["img_fut_raw"].unsqueeze(0).to(device)   # [1,C,H,W]
 
     # 1) Patchify encoder inputs
-    if getattr(model, "use_dino_encoder", False):
-        cur_tokens_enc, H_p, W_p, _ = model._dino_patchify(img_cur_raw)
-        fut_tokens_enc, H2, W2, _ = model._dino_patchify(img_fut_raw)
-    else:
-        cur_tokens_enc, H_p, W_p = model._patchify(img_cur_raw, model.encoder_patch_embed)
-        fut_tokens_enc, H2, W2 = model._patchify(img_fut_raw, model.encoder_patch_embed)
+    cur_tokens_enc, H_p, W_p = model._patchify(img_cur_raw, model.encoder_patch_embed)
+    fut_tokens_enc, H2, W2 = model._patchify(img_fut_raw, model.encoder_patch_embed)
     assert H_p == H2 and W_p == W2, "Encoder patch grids mismatch"
     B, L, D = cur_tokens_enc.shape
 
@@ -79,10 +75,8 @@ def infer_one(model: Emu3LatentActionTokenizer_raw_image_based,
 
     # 5) Decoder transformer and unpatchify (pred path)
     dec_out = model._run_transformer(dec_in, model.decoder_layers)
-
     feat_2d = dec_out.transpose(1, 2).reshape(B, D, H_p, W_p)
-    recons_pad = model.pixel_decoder(feat_2d)
-    recons_pred = recons_pad[..., :img_fut_raw.shape[-2], :img_fut_raw.shape[-1]].contiguous()
+    recons_pred = model.pixel_decoder(feat_2d)
 
     # Optionally decode with forced VQ codes
     recons_forced = None
@@ -101,8 +95,7 @@ def infer_one(model: Emu3LatentActionTokenizer_raw_image_based,
         dec_seq_f = dec_in_f
         dec_out_f = model._run_transformer(dec_seq_f, model.decoder_layers)
         feat_2d_f = dec_out_f.transpose(1, 2).reshape(B, D, H_p, W_p)
-        recons_pad_f = model.pixel_decoder(feat_2d_f)
-        recons_forced = recons_pad_f[..., :img_fut_raw.shape[-2], :img_fut_raw.shape[-1]].contiguous()
+        recons_forced = model.pixel_decoder(feat_2d_f)
 
     return recons_pred.squeeze(0), indices.squeeze(0), (None if recons_forced is None else recons_forced.squeeze(0))
 
@@ -282,8 +275,8 @@ def main():
                 subdir = None
                 if isinstance(fut_action, torch.Tensor):
                     fa = fut_action.detach().cpu().numpy()
-                    _Q01 = np.array([-0.01789146974507183, -0.19088272509455573, -0.1892357842470911], dtype=np.float64)
-                    _Q99 = np.array([6.199554522088146, 0.24262804072441968, 0.1804889553518122], dtype=np.float64)
+                    _Q01 = dataset._Q01
+                    _Q99 = dataset._Q99
                     rel = 0.5 * (fa + 1.0) * (_Q99 - _Q01) + _Q01
                     x = y = yaw = 0.0
                     for dx, dy, dyaw in rel:

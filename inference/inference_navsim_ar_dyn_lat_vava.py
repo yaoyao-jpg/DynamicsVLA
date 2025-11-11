@@ -8,7 +8,7 @@ from torch.utils.data.distributed import DistributedSampler
 from transformers import LogitsProcessor
 
 # project root
-project_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
+project_root = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei"
 
 # Add the 'train' directory for importing DataArguments
 train_dir = os.path.join(project_root, 'train')
@@ -21,9 +21,9 @@ if emu3_path not in sys.path:
     sys.path.insert(0, emu3_path)
 
 from transformers import AutoProcessor
-from emu3.mllm import Emu3Tokenizer, Emu3AutoRegressive, Emu3Pi0Config
+from emu3.mllm import Emu3Tokenizer, Emu3AutoRegressive, Emu3Pi0Config, Emu3AutoRegressiveDynamicToken
 from train_ar import DataArguments  # Import from training script
-from datasets import Emu3DrivingVAVA_AR_Dataset  # Use AR-tailored dataset
+from datasets import Emu3DrivingVAVA_AR_Dataset_raw_image  # Use AR-tailored dataset
 
 
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):
@@ -46,7 +46,7 @@ def parse_args():
     parser.add_argument("--output_dir", required=True, type=str, help="Directory to save inference results.")
     parser.add_argument("--test_data_pkl", required=True, type=str, help="Path to the test data meta pickle file.")
     parser.add_argument("--token_yaml", type=str,
-                        default="data/navsim/processed_data/scene_files/scene_filter/navtest.yaml"
+                        default="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/processed_data/scene_files/scene_filter/navtest.yaml"
                         , help="Path to the token YAML file for naming outputs.")
     parser.add_argument("--num_workers", type=int, default=12, help="Number of dataloader workers.")
     return parser.parse_args()
@@ -74,7 +74,7 @@ def main():
         driving=True,
         use_previous_actions=True,
         actions_format="fast",
-        action_tokenizer_path="/sda1/shuyao_shang/VLA_Emu_Huawei/pretrained_models/fast",
+        action_tokenizer_path="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/pretrained_models/fast",
         frames=1,
         action_frames=8,
         action_dim=3,
@@ -88,7 +88,8 @@ def main():
     # 2. Load Tokenizer and Dataset (Identical to training)
     # ========================================================================================
     # This model path is used for tokenizer config, not model weights
-    vlm_model_path_for_tokenizer = "/sda1/shuyao_shang/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node"
+    vlm_model_path_for_tokenizer = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/logs/train_nuplan_6va_v0.2_multi_node"
+    pretrain_lat_path = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/logs/train_navsim_lat_200k"
     tokenizer = Emu3Tokenizer.from_pretrained(
         vlm_model_path_for_tokenizer,
         model_max_length=1400,  # From train script
@@ -104,10 +105,10 @@ def main():
 
     # Setup token mapping and constraints (critical for action decoding)
     last_token_id = tokenizer.pad_token_id - 1
-    allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size, last_token_id + 1)) + [151845]  # EOA token
+    allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size + 1, last_token_id + 1)) + [151845]  # EOA token
     logits_processor = [ActionIDConstraintLogitsProcessor(allowed_token_ids)]
 
-    dataset = Emu3DrivingVAVA_AR_Dataset(data_args, tokenizer=tokenizer)
+    dataset = Emu3DrivingVAVA_AR_Dataset_raw_image(data_args, tokenizer=tokenizer)
 
     # ========================================================================================
     # 3. Setup DataLoader with DistributedSampler
@@ -126,10 +127,11 @@ def main():
     # 4. Load Model
     # ========================================================================================
     model_config = Emu3Pi0Config.from_pretrained(os.path.join(args.emu_hub, "config.json"))
-    model, loading_info = Emu3AutoRegressive.from_pretrained(
+    model, loading_info = Emu3AutoRegressiveDynamicToken.from_pretrained(
         args.emu_hub,
         config=model_config,
         pretrain_vlm_path=vlm_model_path_for_tokenizer,  # Must match tokenizer's
+        pretrain_lat_path=pretrain_lat_path,
         torch_dtype=torch.bfloat16,
         trust_remote_code=True,
         output_loading_info=True
@@ -147,7 +149,7 @@ def main():
     with open(args.token_yaml, 'r') as f:
         token_list = yaml.safe_load(f)['tokens']
 
-    norm_stats_path = "/sda1/shuyao_shang/VLA_Emu_Huawei/configs/normalizer_navsim_trainval/norm_stats.json"
+    norm_stats_path = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/configs/normalizer_navsim_trainval/norm_stats.json"
     norm_cfg = json.load(open(norm_stats_path, 'r'))
     action_low = torch.tensor(norm_cfg['norm_stats']['libero']['q01'], device=device)
     action_high = torch.tensor(norm_cfg['norm_stats']['libero']['q99'], device=device)
@@ -178,7 +180,9 @@ def main():
                 vlm_attention_mask=batch.get("vlm_attention_mask", None),
                 pre_action=batch["pre_action"].to(torch.bfloat16),
                 cmd=batch["cmd"].to(torch.bfloat16),
-                max_new_tokens=15,  # will stop early at <eoa>
+                img_cur_raw=batch["img_cur_raw"].to(torch.bfloat16),
+                img_fut_raw=batch["img_fut_raw"].to(torch.bfloat16),
+                max_new_tokens=20,  # will stop early at <eoa>
                 do_sample=False,
                 logits_processor=logits_processor,
             )
