@@ -324,21 +324,21 @@ class Emu3Attention(nn.Module):
         self.attention_dropout = config.attention_dropout
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
-        if config.head_dim is not None:
-            self.head_dim = config.head_dim
-        else:
-            self.head_dim = self.hidden_size // self.num_heads
+        # if config.head_dim is not None:
+        #     self.head_dim = config.head_dim
+        # else:
+        self.head_dim = self.hidden_size // self.num_heads
         self.num_key_value_heads = config.num_key_value_heads
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         self.max_position_embeddings = config.max_position_embeddings
         self.rope_theta = config.rope_theta
         self.is_causal = True
 
-        # if (self.head_dim * self.num_heads) != self.hidden_size:
-        #     raise ValueError(
-        #         f"hidden_size must be divisible by num_heads (got `hidden_size`: {self.hidden_size}"
-        #         f" and `num_heads`: {self.num_heads})."
-        #     )
+        if (self.head_dim * self.num_heads) != self.hidden_size:
+            raise ValueError(
+                f"hidden_size must be divisible by num_heads (got `hidden_size`: {self.hidden_size}"
+                f" and `num_heads`: {self.num_heads})."
+            )
 
         self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=config.qkv_bias)
         self.k_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.qkv_bias)
@@ -845,7 +845,7 @@ class Emu3DecoderLayer(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.dropout = nn.Dropout(config.attention_dropout)
-        self.self_attn = EMU3_ATTENTION_CLASSES[config._attn_implementation](config=config, layer_idx=layer_idx)
+        self.self_attn =  Emu3SdpaAttention(config=config, layer_idx=layer_idx) # EMU3_ATTENTION_CLASSES[config._attn_implementation](config=config, layer_idx=layer_idx)
 
         self.mlp = Emu3MLP(config)
         self.input_layernorm = Emu3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1850,6 +1850,10 @@ class Emu3Base(Emu3PreTrainedModel):
             past_key_values: Optional[List[torch.FloatTensor]] = None,
             inputs_embeds: Optional[torch.FloatTensor] = None,
             labels: Optional[torch.LongTensor] = None,
+            action: Optional[torch.Tensor] = None,
+            pre_action: Optional[torch.Tensor] = None,
+            cmd: Optional[torch.Tensor] = None,
+            token=None,
             use_cache: Optional[bool] = None,
             output_attentions: Optional[bool] = None,
             output_hidden_states: Optional[bool] = None,

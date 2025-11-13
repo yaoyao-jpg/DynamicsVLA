@@ -37,7 +37,7 @@ else:
         "Emu3PretrainedModel",
         "Emu3ForCausalLM",
         "Emu3MoE",
-        "Emu3Base"
+        "Emu3Base",
         "Emu3Pi0",
         "Emu3QFormer",
         "Emu3AutoRegressive",

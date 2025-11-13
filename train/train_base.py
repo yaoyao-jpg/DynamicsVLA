@@ -20,34 +20,9 @@ parent_dir = os.path.dirname(current_dir)
 sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig
 from transformers import AutoModel, Trainer
-from datasets import Emu3WorldModelDataset
-from datasets import Emu3RealRobotDataset
+
 from datasets import Emu3DrivingDataset, Emu3DrivingVAVADataset, Emu3DrivingNuplan6VDynADataset
 from torch.utils.data import WeightedRandomSampler, DataLoader
-
-
-class WeightedSamplerTrainer(Trainer):
-    def get_train_dataloader(self):
-        # 从 train_dataset 中获取 sample_weights
-        sample_weights = torch.tensor(
-            self.train_dataset.sample_weights, dtype=torch.double
-        )
-        # 用 sample_weights 构建 WeightedRandomSampler
-        sampler = WeightedRandomSampler(
-            weights=sample_weights,
-            num_samples=len(sample_weights),
-            replacement=True
-        )
-
-        return DataLoader(
-            self.train_dataset,
-            batch_size=self.args.train_batch_size,
-            sampler=sampler,
-            collate_fn=self.data_collator,
-            drop_last=self.args.dataloader_drop_last,
-            num_workers=self.args.dataloader_num_workers,
-            pin_memory=self.args.dataloader_pin_memory,
-        )
 
 
 @dataclass
@@ -128,6 +103,10 @@ def get_dataset_split(data_args, tokenizer):
         full_dataset = Emu3DrivingNuplan6VDynADataset(data_args, tokenizer=tokenizer)
         split = full_dataset.train_test_split(test_size=0.01, seed=42)
         return split["train"], split["test"]
+    elif data_args.data_type == "navsim_vava":
+        full_dataset = Emu3DrivingVAVADataset(data_args, tokenizer=tokenizer)
+        split = full_dataset.train_test_split(test_size=0.01, seed=42)
+        return split["train"], split["test"]
     else:
         raise NotImplementedError
 
@@ -168,14 +147,13 @@ def train():
 
     # Initialize dataset
     train_dataset, eval_dataset = get_dataset_split(data_args, tokenizer)
-    # train_dataset = get_dataset(data_args, tokenizer)
 
     # Setup Trainer
     trainer = tf.Trainer(
         model=model,
         args=training_args,
         train_dataset=train_dataset,
-        eval_dataset=eval_dataset,  # ✅ 加上这个
+        eval_dataset=eval_dataset,
         tokenizer=tokenizer,
     )
 

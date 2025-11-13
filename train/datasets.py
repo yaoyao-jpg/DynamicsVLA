@@ -665,8 +665,8 @@ class Emu3DrivingVAVADataset(Emu3SFTDataset):
 
         for image_path in img_list[start_idx - 2 * (num_frames - 1):start_idx + 1:2]:
             real_image_path = image_path
-            real_image_path = image_path.replace("/home/yingyan.li/repo/VLA_Emu_Huawei", "/sda1/shuyao_shang/VLA_Emu_Huawei")
-            real_image_path = real_image_path.replace("/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei","/sda1/shuyao_shang/VLA_Emu_Huawei")
+            # real_image_path = image_path.replace("/home/yingyan.li/repo/VLA_Emu_Huawei", "/sda1/shuyao_shang/VLA_Emu_Huawei")
+            # real_image_path = real_image_path.replace("/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei","/sda1/shuyao_shang/VLA_Emu_Huawei")
             selected_frames.append(np.load(real_image_path).reshape(1, 18, 32))
 
         tensor_frames = [torch.from_numpy(frame) for frame in selected_frames]
@@ -1082,7 +1082,7 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
     - No text and no action are used/returned
     """
 
-    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer", is_train: bool = True):
         super().__init__(args, tokenizer=tokenizer)
         # Follow driving datasets' convention for deterministic frame selection
         self.cur_idx = args.cur_frame_idx if hasattr(args, "cur_frame_idx") else 3
@@ -1098,9 +1098,15 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
             name: F.one_hot(torch.tensor(i), num_classes=len(self.text_name_list)).float()
             for i, name in enumerate(self.text_name_list)
         }
-        self.is_train = True  # 默认训练态
-        self.random_pair_sampling = True
+
+        self.is_train = is_train
+        if self.is_train:
+            self.random_pair_sampling = True
+        else:
+            self.random_pair_sampling = False
+
         self.indices = np.arange(len(self.data))  # 视图索引
+
         if "nuplan" in self.args.data_path:
             self.use_nuplan_data = True
         else:
@@ -1583,7 +1589,6 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
         self.resolution = args.resolution if hasattr(args, 'resolution') else (18, 32)
         self.action_hz = args.action_hz if hasattr(args, 'action_hz') else 2  # action采样频率，默认2hz
         self.va_pair_num = args.va_pair_num if hasattr(args, 'va_pair_num') else 6  # 每个样本的视觉-动作对数量
-        self.pretrain_lat_path = args.pretrain_lat_path if hasattr(args, 'pretrain_lat_path') else ''
         self.num_latent_tokens = args.num_latent_tokens if hasattr(args, 'num_latent_tokens') else 8
 
     def wrap_dynamic_sequence(self, dynamic_ids: List[int]) -> torch.Tensor:
@@ -1702,11 +1707,11 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
             # 要求shape必须为self.num_latent_tokens
             assert dyn_indices.shape[0] == self.num_latent_tokens, "Latent code shape mismatch!"
 
+            # 将 VQ indices 映射到词表（放在 action token 段之前）
             pad_id = getattr(self.tokenizer, "pad_token_id", 151643)
             last_action_token_id = pad_id - 1
             action_vocab_size = 2048
             last_dynamic_token_id = last_action_token_id - action_vocab_size
-            # 将 VQ indices 映射到词表（放在 action token 段之前）
             dyn_token_ids = (last_dynamic_token_id - torch.tensor(dyn_indices, dtype=torch.long)).tolist()
 
             # sample变成 [Text, Image, Previous_Action, <bod>, Dynamic, <eod>]

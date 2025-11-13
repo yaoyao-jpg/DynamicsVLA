@@ -187,7 +187,7 @@ def build_dataset(args, tokenizer: Emu3Tokenizer):
         codebook_size=32768,
         ignore_index=-100,
     )
-    ds = Emu3Driving_LatentActionTokenizer_raw_image_Dataset(data_args, tokenizer=tokenizer)
+    ds = Emu3Driving_LatentActionTokenizer_raw_image_Dataset(data_args, tokenizer=tokenizer, is_train=False)
     return ds
 
 

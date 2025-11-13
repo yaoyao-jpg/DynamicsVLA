@@ -42,6 +42,7 @@ from typing import List
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from PIL import Image
 from tqdm import tqdm
 
@@ -49,11 +50,15 @@ from tqdm import tqdm
 from pathlib import Path
 import sys
 
-# Ensure reference/Emu3 in path relative to repo root
+# Resolve repo root dynamically from this file location
 REPO_ROOT = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei"
-EMU3_DIR = REPO_ROOT / "reference" / "Emu3"
-if str(EMU3_DIR) not in sys.path:
-    sys.path.append(str(EMU3_DIR))
+EMU3_DIR = os.path.join(REPO_ROOT, "reference", "Emu3")
+
+# Ensure paths are available (prepend for priority)
+if EMU3_DIR not in sys.path:
+    sys.path.insert(0, EMU3_DIR)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 from emu3.mllm import Emu3LatentActionTokenizer_raw_image_based  # noqa: E402
 
 
@@ -78,12 +83,14 @@ def load_raw_image_tensor(jpg_path: str) -> torch.Tensor:
     """
     img = Image.open(jpg_path).convert("RGB")
     img = img.resize((256, 144))  # (W, H)
-    arr = np.asarray(img, dtype=np.uint8)
+    # Use a writeable copy to avoid PyTorch warning about non-writable NumPy arrays
+    arr = np.array(img, dtype=np.uint8, copy=True)
     ten = torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0  # [3, 144, 256] in [0,1]
     ten = (ten - 0.5) / 0.5  # [-1, 1]
     return ten
 
 
+# Core extraction remains the same; helper functions below.
 @torch.inference_mode()
 def extract_dynamic_indices_between_pairs(
     lat_tokenizer: Emu3LatentActionTokenizer_raw_image_based,
@@ -147,6 +154,36 @@ def process_scene(
     return dyn
 
 
+def init_distributed_if_available(preferred_device: str) -> tuple[torch.device, int, int, bool]:
+    """Initialize torch.distributed if launched by torchrun.
+
+    Returns: (device, rank, world_size, is_master)
+    """
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size > 1:
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        if not dist.is_initialized():
+            dist.init_process_group(backend=backend)
+        rank = dist.get_rank()
+        local_rank = int(os.environ.get("LOCAL_RANK", rank))
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            device = torch.device(f"cuda:{local_rank}")
+        else:
+            device = torch.device("cpu")
+        is_master = rank == 0
+    else:
+        device = torch.device(preferred_device if ("cuda" in preferred_device and torch.cuda.is_available()) else "cpu")
+        rank, world_size, is_master = 0, 1, True
+    return device, rank, world_size, is_master
+
+
+def shard_indices(n: int, world_size: int, rank: int) -> List[int]:
+    indices = np.arange(n, dtype=np.int64)
+    shards = np.array_split(indices, world_size)
+    return [int(x) for x in shards[rank]]
+
+
 def main():
     parser = argparse.ArgumentParser(description="Offline dynamic code extractor for nuPlan pickles")
     parser.add_argument("--input", default="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/nuplan/processed_data/meta/nuplan_processed_data.pkl",
@@ -155,7 +192,7 @@ def main():
                         help="Path to output pickle")
     parser.add_argument(
         "--lat-path",
-        required=True,
+        default="/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/logs/train_nuplan_lat_300k",
         help="Path to pretrained Emu3LatentActionTokenizer_raw_image_based",
     )
     parser.add_argument(
@@ -163,12 +200,15 @@ def main():
         default="/mnt/vdb1/weisong.liu/data/nuplan/images",
         help="Root directory of nuPlan raw images (scene/CAM_F0/*.jpg)",
     )
-    parser.add_argument("--device", default="cuda", help="Device to run on (e.g., cuda, cuda:0, cpu)")
-    parser.add_argument("--limit", type=int, default=None, help="Optional limit on number of scenes for debugging")
+    parser.add_argument("--device", default="cuda:0", help="Device to run on (e.g., cuda, cuda:0, cpu)")
 
     args = parser.parse_args()
 
-    device = torch.device(args.device if torch.cuda.is_available() or "cpu" not in args.device else "cpu")
+    # cudnn tuning for speed
+    torch.backends.cudnn.benchmark = True
+
+    # initialize distributed (torchrun)
+    device, rank, world_size, is_master = init_distributed_if_available(args.device)
 
     # Load data
     with open(args.input, "rb") as f:
@@ -184,27 +224,61 @@ def main():
         p.requires_grad_(False)
     lat_tokenizer.to(device)
 
-    out_data = []
+    # Determine my shard of indices
+    total_n = len(data)
+    my_indices = shard_indices(total_n, world_size, rank)
 
-    it = data if args.limit is None else data[: args.limit]
-    for scene in tqdm(it, desc="Extracting dynamic codes"):
+    out_pairs = []  # list of (global_idx, dyn_array)
+    for idx in tqdm(my_indices, desc=f"Rank {rank} extracting", disable=not is_master):
+        scene = data[idx]
         dyn = process_scene(scene, lat_tokenizer, args.images_root, device)
+        out_pairs.append((idx, dyn))
 
-        new_scene = dict(scene)
-        new_scene["dynamic"] = dyn  # (T, Q), -1 in tail where t+10 invalid
-        out_data.append(new_scene)
+    # Gather results to rank 0
+    if world_size > 1:
+        if is_master:
+            gathered = [None for _ in range(world_size)]
+            dist.gather_object(out_pairs, gathered, dst=0)
+            # Reassemble by writing dynamics back to a shallow copy of original scenes
+            base = [dict(data[i]) for i in range(total_n)]
+            for part in gathered:
+                if part is None:
+                    continue
+                for gi, dyn in part:
+                    if gi < total_n:
+                        base[gi]["dynamic"] = dyn
+            out_data = base
+        else:
+            dist.gather_object(out_pairs, None, dst=0)
+            out_data = None
+        dist.barrier()
+    else:
+        # single process: write dynamics into scenes directly
+        out_data = []
+        for gi, dyn in out_pairs:
+            sc = dict(data[gi])
+            sc["dynamic"] = dyn
+            out_data.append(sc)
 
     # Save new pickle
-    out_dir = osp.dirname(args.output)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(args.output, "wb") as f:
-        pickle.dump(out_data, f)
+    # Only rank 0 writes final pickle
+    if is_master:
+        # Sanity: all filled
+        missing = sum(1 for x in out_data if x is None)
+        if missing:
+            print(f"[Warning] {missing} scenes missing in gathered results; they will be dropped.")
+            out_data = [x for x in out_data if x is not None]
 
-    print(
-        f"Done. Wrote {len(out_data)} scenes with dynamic codes to {args.output}. "
-        f"LAT Q={int(lat_tokenizer.num_latent_tokens)}. Device={device}."
-    )
+        out_dir = osp.dirname(args.output)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.output, "wb") as f:
+            pickle.dump(out_data, f)
+
+        print(
+            f"Done. Wrote {len(out_data)} scenes with dynamic codes to {args.output}. "
+            f"LAT Q={int(lat_tokenizer.num_latent_tokens)}. Device={device}. WorldSize={world_size}"
+        )
 
 
 if __name__ == "__main__":
