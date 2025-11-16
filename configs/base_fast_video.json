@@ -30,6 +30,7 @@
   "tie_word_embeddings": false,
   "torch_dtype": "float32",
   "transformers_version": "4.44.0",
+  "_attn_implementation":"flash_attention_2",
   "use_cache": true,
   "vocab_size": 184622,
   "vision_loss_weight": 0.5

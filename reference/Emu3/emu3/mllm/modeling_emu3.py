@@ -845,7 +845,7 @@ class Emu3DecoderLayer(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.dropout = nn.Dropout(config.attention_dropout)
-        self.self_attn =  Emu3SdpaAttention(config=config, layer_idx=layer_idx) # EMU3_ATTENTION_CLASSES[config._attn_implementation](config=config, layer_idx=layer_idx)
+        self.self_attn = EMU3_ATTENTION_CLASSES[config._attn_implementation](config=config, layer_idx=layer_idx)
 
         self.mlp = Emu3MLP(config)
         self.input_layernorm = Emu3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -946,17 +946,14 @@ class Emu3PreTrainedModel(PreTrainedModel):
 
     def _init_weights(self, module):
         std = self.config.initializer_range
-        if isinstance(module, (nn.Linear, nn.Conv2d)):
+        if isinstance(module, nn.Linear):
             module.weight.data.normal_(mean=0.0, std=std)
             if module.bias is not None:
                 module.bias.data.zero_()
-        # elif isinstance(module, nn.Embedding):
-        #     module.weight.data.normal_(mean=0.0, std=std)
-        #     if module.padding_idx is not None:
-        #         module.weight.data[module.padding_idx].zero_()
-        elif isinstance(module, nn.LayerNorm):
-            module.bias.data.zero_()
-            module.weight.data.fill_(1.0)
+        elif isinstance(module, nn.Embedding):
+            module.weight.data.normal_(mean=0.0, std=std)
+            if module.padding_idx is not None:
+                module.weight.data[module.padding_idx].zero_()
 
 
 def _prepare_4d_tailored_attention_mask_for_sdpa(attention_mask: Optional[torch.Tensor],
@@ -4796,6 +4793,20 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
             w.copy_(w_fp32.to(w.dtype))
             if self.pixel_decoder[0].bias is not None:
                 nn.init.zeros_(self.pixel_decoder[0].bias)
+
+    def _init_weights(self, module):
+        std = self.config.initializer_range
+        if isinstance(module, (nn.Linear, nn.Conv2d)):
+            module.weight.data.normal_(mean=0.0, std=std)
+            if module.bias is not None:
+                module.bias.data.zero_()
+        # elif isinstance(module, nn.Embedding):
+        #     module.weight.data.normal_(mean=0.0, std=std)
+        #     if module.padding_idx is not None:
+        #         module.weight.data[module.padding_idx].zero_()
+        elif isinstance(module, nn.LayerNorm):
+            module.bias.data.zero_()
+            module.weight.data.fill_(1.0)
 
     def _patchify(self, pixel_values: torch.Tensor, patch_module: nn.Module) -> Tuple[torch.Tensor, int, int]:
         feat = patch_module(pixel_values)  # [B, D, H_p, W_p]

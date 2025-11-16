@@ -75,7 +75,7 @@ class TrainingArguments(tf.TrainingArguments):
     report_to: List[str] = field(default_factory=list)
     remove_unused_columns: bool = field(default=False)
     min_learning_rate: Optional[float] = field(default=None)
-    attn_type: Optional[str] = field(default=None)  # field(default="fa2")
+    attn_type: Optional[str] = field(default="fa2")
     image_area: Optional[int] = field(default=None)
     max_position_embeddings: Optional[int] = field(default=None)
     from_scratch: bool = field(default=False)
@@ -93,8 +93,8 @@ def load_model(model_args, model_config, training_args):
     return Emu3Base.from_pretrained(
         model_args.model_name_or_path,
         config=model_config,
-        attn_implementation="flash_attention_2" if training_args.attn_type == "fa2" else None,
-        torch_dtype=torch.bfloat16 if training_args.bf16 else None,
+        attn_implementation="flash_attention_2" if training_args.attn_type == "fa2" else "sdpa",
+        torch_dtype=torch.bfloat16,
     )
 
 

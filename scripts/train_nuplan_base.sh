@@ -1,16 +1,15 @@
 NGPUS=8
 
-# 硬编码适配本地仓库路径
 REPO_ROOT="/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei"
 DATA_ROOT="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei"
 
-DATAPATH="${DATA_ROOT}/data/nuplan/processed_data/meta/nuplan_processed_data.pkl"
+DATAPATH="${DATA_ROOT}/data/nuplan/processed_data/meta/nuplan_processed_data_w_lat.pkl"
 VQ_ROOT="${DATA_ROOT}/data/nuplan/processed_data/vq_codes_low_res_corrected_merge"
 ACTION_TOKENIZER_PATH="${DATA_ROOT}/pretrained_models/fast"
 NORMALIZER_PATH="${DATA_ROOT}/configs/normalizer_nuplan"
 MODEL_PATH="${DATA_ROOT}/pretrained_models/Emu3-Stage1"
 
-CONFIG_PATH="${REPO_ROOT}/configs/moe_fast_video.json"
+CONFIG_PATH="${REPO_ROOT}/configs/base_fast_video.json"
 DEEPSPEED_CONFIG="${REPO_ROOT}/scripts/sft/zero3_offload.json"
 
 echo "Repository root: $REPO_ROOT"
@@ -74,6 +73,7 @@ torchrun \
     --actions_format fast \
     --action_tokenizer_path ${ACTION_TOKENIZER_PATH} \
     --deepspeed ${DEEPSPEED_CONFIG} \
+    --attn_type fa2 \
     --output_dir logs/${EXP_NAME} \
     --learning_rate 2e-4 \
     --null_prompt_prob 0.15 \
@@ -95,9 +95,9 @@ torchrun \
     --per_device_train_batch_size 4 \
     --frames 1 \
     --action_frames 8 \
-    --max_position_embeddings 4000 \
+    --max_position_embeddings 3700 \
     --seed 42 \
-    --logging_steps 10 \
+    --logging_steps 5 \
     --gradient_checkpointing True \
     --gradient_accumulation_steps 3 \
     --save_strategy no \
@@ -109,7 +109,7 @@ torchrun \
     --actions True \
     --use_gripper False \
     --driving True \
-    --evaluation_strategy steps \
+    --evaluation_strategy no \
     --eval_steps 4050 \
     --per_device_eval_batch_size 4 \
     --eval_accumulation_steps 1 \

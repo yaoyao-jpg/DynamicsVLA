@@ -1611,9 +1611,9 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
         return sample
 
     def frames_to_tensor(self, img_list, action_prompt, cur_idx):
-        selected_frames = [np.load(osp.join(self.vq_root, img_list[cur_idx])).reshape(1, *self.resolution)]  # [1, 18,32]
+        selected_frames = [np.load(osp.join(self.vq_root, img_list[cur_idx])).reshape(1, 18, 32)]  # [1, 18,32]
         tensor_frames = [torch.from_numpy(frame) for frame in selected_frames]  # [1, 18,32]
-        img_tensor = torch.stack(tensor_frames, dim=1)  # [1, 1, 18,32]
+        img_tensor = torch.stack(tensor_frames, dim=1)  # [1, 1, 18, 32]
         selected_actions = np.array(action_prompt[cur_idx, :2])  # 只选择前两个动作, shape: (2, 3)
         return img_tensor.squeeze(0), selected_actions
 
@@ -1702,8 +1702,8 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
             if isinstance(dyn_indices, list):
                 dyn_indices = np.array(dyn_indices)
             dyn_indices = dyn_indices.astype(np.int64)
-            # 要求必须都是1-128的值
-            assert np.all(dyn_indices >= 1) and np.all(dyn_indices <= 128), "Dynamic indices must be in the range of 1-128"
+            # 要求必须都是0-127的值
+            assert np.all(dyn_indices >= 0) and np.all(dyn_indices <= 127), f"Dynamic indices must be in the range of 0-127, but got {dyn_indices}"
             # 要求shape必须为self.num_latent_tokens
             assert dyn_indices.shape[0] == self.num_latent_tokens, "Latent code shape mismatch!"
 

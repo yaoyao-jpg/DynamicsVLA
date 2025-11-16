@@ -14,7 +14,7 @@ DATA_DIR='/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei'
 DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl"
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 
-EXP_NAME=train_navsim_base_vava_4k
+EXP_NAME=train_navsim_base_vava_4k_wo_v_loss
 
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
@@ -32,7 +32,7 @@ torchrun \
     --action_tokenizer_path ${ACTION_TOKENIZER_PATH} \
     --deepspeed scripts/sft/zero3_offload.json \
     --output_dir logs/${EXP_NAME} \
-    --learning_rate 5e-5 \
+    --learning_rate 8e-5 \
     --null_prompt_prob 0.15 \
     --weight_decay 0.1 \
     --min_learning_rate 1e-6 \
@@ -43,7 +43,7 @@ torchrun \
     --bf16 True \
     --tf32 True \
     --data_path ${DATAPATH} \
-    --max_steps 4000 \
+    --max_steps 4300 \
     --dataloader_num_workers 12 \
     --lr_scheduler_type cosine_with_min_lr \
     --warmup_steps 100 \
@@ -76,4 +76,4 @@ torchrun \
  torchrun --nproc_per_node=${NGPUS} inference/inference_navsim_base_vava.py \
       --emu_hub logs/${EXP_NAME} \
       --output_dir logs/${EXP_NAME}/json_output \
-      --test_data_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl \
+      --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl \
