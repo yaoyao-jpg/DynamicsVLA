@@ -1841,6 +1841,7 @@ class Emu3Base(Emu3PreTrainedModel):
             past_key_values: Optional[List[torch.FloatTensor]] = None,
             inputs_embeds: Optional[torch.FloatTensor] = None,
             labels: Optional[torch.LongTensor] = None,
+            fut_image: Optional[torch.LongTensor] = None,
             action: Optional[torch.Tensor] = None,
             pre_action: Optional[torch.Tensor] = None,
             cmd: Optional[torch.Tensor] = None,
@@ -2039,7 +2040,7 @@ class Emu3Base(Emu3PreTrainedModel):
 class Emu3BaseQuery(Emu3PreTrainedModel):
     _tied_weights_keys = ["lm_head.weight"]
 
-    def __init__(self, config):
+    def __init__(self, config:Emu3Config):
         super().__init__(config)
 
         # Base model (the same as in Emu3ForCausalLM)
@@ -2059,14 +2060,30 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
         self.action_loss_only = True
         self.boa_token_id = 151844
         self.eoa_token_id = 151845
+        self.action_token_start_id = 151642 - 2048 + 1
+        self.action_token_end_id = 151642
 
-        if self.action_loss_only:
-            self.use_weight = True
-            self.vision_loss_weight = 0.0
-            self.eov_token_id = config.eov_token_id
-            self.bov_token_id = config.bov_token_id
-            self.action_token_start_id = 151642 - 2048 + 1
-            self.action_token_end_id = 151642
+        self.fut_hidden_size = 1024
+        self.fut_codebook_size = 32768
+        self.aux_fut_loss_weight = 0.1
+        self.fut_token_id = getattr(config, "fut_token_id", 151841)
+
+        self.fut_proj = nn.Linear(config.hidden_size, self.fut_hidden_size)
+        self.fut_query_embed = nn.Parameter(
+            torch.randn(1, 1, self.fut_hidden_size) * float(getattr(config, "initializer_range", 0.02))
+        )
+
+        fut_config = copy.deepcopy(config)
+        fut_config.hidden_size = 1024
+        fut_config.intermediate_size = 4096
+        fut_config.num_attention_heads = 16
+        fut_config.num_key_value_heads = 4
+        fut_config.attention_dropout = 0.0
+
+        self.fut_encoder_layers = nn.ModuleList(
+            Emu3EncoderLayer(fut_config, i) for i in range(3)
+        )
+        self.fut_dec_head = nn.Linear(self.fut_hidden_size, self.fut_codebook_size, bias=False)
 
         self.post_init()
 
@@ -2080,6 +2097,7 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             past_key_values: Optional[List[torch.FloatTensor]] = None,
             inputs_embeds: Optional[torch.FloatTensor] = None,
             labels: Optional[torch.LongTensor] = None,
+            fut_image: Optional[torch.LongTensor] = None,
             action: Optional[torch.Tensor] = None,
             pre_action: Optional[torch.Tensor] = None,
             cmd: Optional[torch.Tensor] = None,
@@ -2176,6 +2194,63 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
                 shift_logits = shift_logits.view(-1, self.config.vocab_size)
                 shift_labels = shift_labels.view(-1).to(shift_logits.device)
                 loss = loss_fct(shift_logits, shift_labels)
+
+        elif not self.training:
+            logits = self.lm_head(hidden_states).float()
+
+        # Aux future-image CE loss (uses <fut> backbone features)
+        if self.aux_fut_loss_weight > 0.0:
+            bsz, seq_len = input_ids.shape
+            fut_mask = input_ids.eq(self.fut_token_id)  # [B, S]
+
+            if fut_mask.any():
+                fut_counts = fut_mask.sum(dim=1)  # [B]
+                n_fut = int(fut_counts[0].item())
+                if not torch.all(fut_counts == n_fut):
+                    raise ValueError(f"Inconsistent number of <fut> tokens in batch: {fut_counts.tolist()}")
+
+                # 1) 取出 backbone 在 <fut> 位置的 hidden
+                fut_hidden = hidden_states[fut_mask].view(bsz, n_fut, hidden_states.size(-1))  # [B, n, d_model]
+
+                # 2) 映射到 1024 维
+                fut_hidden_1024 = self.fut_proj(fut_hidden)  # [B, n, 1024]
+
+                # 3) 准备 576 个 query token
+                fut_image_flat = fut_image.view(bsz, -1)  # [B, 576]
+                num_queries = fut_image_flat.size(1)
+                queries = self.fut_query_embed.expand(bsz, num_queries, -1)  # [B, 576, 1024]
+
+                # 4) 拼接得到 [B, n + 576, 1024]
+                enc_in = torch.cat([fut_hidden_1024, queries], dim=1)
+                B_enc, S_enc, _ = enc_in.shape
+
+                # 5) 位置编码（RoPE 需要 position_ids）
+                pos_ids = torch.arange(S_enc, device=enc_in.device, dtype=torch.long).view(1, -1).expand(B_enc, -1)
+
+                # 6) 3 层 Emu3EncoderLayer（双向注意力）
+                h = enc_in
+                for layer in self.fut_encoder_layers:
+                    h = layer(
+                        h,
+                        attention_mask=None,
+                        position_ids=pos_ids,
+                        output_attentions=False,
+                        use_cache=False,
+                    )[0]
+
+                # 7) 取出 576 个 query 的输出
+                query_out = h[:, n_fut:, :]  # [B, 576, 1024]
+
+                # 8) 过 `fut_dec_head` 得到 VQ code logits
+                fut_logits = self.fut_dec_head(query_out)  # [B, 576, 32768]
+
+                fut_logits_flat = fut_logits.reshape(-1, self.fut_codebook_size)
+                fut_targets_flat = fut_image_flat.reshape(-1).to(fut_logits_flat.device)
+
+                aux_loss_fct = CrossEntropyLoss()
+                aux_loss = aux_loss_fct(fut_logits_flat, fut_targets_flat)
+
+                loss = loss + self.aux_fut_loss_weight * aux_loss
 
         # 后面返回的部分稍微兼容一下 logits = None 的情况
         if not return_dict:

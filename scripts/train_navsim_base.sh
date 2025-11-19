@@ -97,7 +97,6 @@ torchrun \
 
 
 # NAVSIM metric
-
 ${PYTHON_NAVSIM_PATH} inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
   train_test_split=navtest \
   agent=emu_vla_agent \

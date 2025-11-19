@@ -149,6 +149,7 @@ class Emu3Config(PretrainedConfig):
         eof_token_id: int = 151847,
         bod_token_id: int = 151842,
         eod_token_id: int = 151843,
+        fut_token_id: int = 151841,
         image_area: int = 720 * 720, 
         pretraining_tp: int = 1,
         tie_word_embeddings: bool = False,
