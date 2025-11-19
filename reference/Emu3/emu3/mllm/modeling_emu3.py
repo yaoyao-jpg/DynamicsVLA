@@ -1,4 +1,4 @@
-# coding=utf-8
+﻿# coding=utf-8
 # Copyright 2024 The Emu team, BAAI and The HuggingFace Inc. team. All rights reserved.
 #
 # This code is based on EleutherAI's GPT-NeoX library and the GPT-NeoX
@@ -1817,25 +1817,19 @@ class Emu3Base(Emu3PreTrainedModel):
 
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
+        self.action_loss_only = True
+        self.boa_token_id = 151844
+        self.eoa_token_id = 151845
+
+        if self.action_loss_only:
+            self.use_weight = True
+            self.vision_loss_weight = 0.0
+            self.eov_token_id = config.eov_token_id
+            self.bov_token_id = config.bov_token_id
+            self.action_token_start_id = 151642 - 2048 + 1
+            self.action_token_end_id = 151642
+
         self.post_init()
-
-    def get_input_embeddings(self):
-        return self.model.embed_tokens
-
-    def set_input_embeddings(self, value):
-        self.model.embed_tokens = value
-
-    def get_output_embeddings(self):
-        return self.lm_head
-
-    def set_output_embeddings(self, new_embeddings):
-        self.lm_head = new_embeddings
-
-    def set_decoder(self, decoder):
-        self.model = decoder
-
-    def get_decoder(self):
-        return self.model
 
     @add_start_docstrings_to_model_forward(EMU3_INPUTS_DOCSTRING)
     @replace_return_docstrings(output_type=CausalLMOutputWithPast, config_class=_CONFIG_FOR_DOC)
@@ -1889,34 +1883,65 @@ class Emu3Base(Emu3PreTrainedModel):
 
         seq_len = hidden_states.shape[1]
 
-        if self.config.pretraining_tp > 1:
-            lm_head_slices = self.lm_head.weight.split(self.vocab_size // self.config.pretraining_tp, dim=0)
-            logits = [F.linear(hidden_states, lm_head_slices[i]) for i in range(self.config.pretraining_tp)]
-            logits = torch.cat(logits, dim=-1)
-        else:
-            logits = self.lm_head(hidden_states)
-        logits = logits.float()
-
         loss = None
+        logits = None
+
         if labels is not None:
-            # Shift so that tokens < n predict n
-            shift_logits = logits[..., :-1, :].contiguous()
             shift_labels = labels[..., 1:].contiguous()
-            # Flatten the tokens
-            if self.use_weight:
-                weights = torch.ones(self.config.vocab_size)
-                vision_token_range = range(self.bov_token_id, self.eov_token_id + 1)
-                weights[vision_token_range] = self.vision_loss_weight
-                loss_fct = CrossEntropyLoss(weight=weights.to(logits.device))
+            shift_hidden_states = hidden_states[..., :-1, :]
+
+            if self.action_loss_only:
+                # 只对有 label 的位置算 logits
+                active_positions = shift_labels.ne(-100)          # (bs, seq_len-1) bool
+
+                if active_positions.any():
+                    # 选出需要参与 loss 的 hidden 和 label
+                    active_hidden = shift_hidden_states[active_positions] # (N_active, hidden_size)
+                    active_labels = shift_labels[active_positions] # (N_active,)
+
+                    loss_fct = CrossEntropyLoss()
+
+                    # 只对 active_hidden 过 lm_head
+                    logits_for_loss = self.lm_head(active_hidden)
+                    logits_for_loss = logits_for_loss.float()
+
+                    loss = loss_fct(
+                        logits_for_loss.view(-1, self.config.vocab_size),
+                        active_labels.view(-1).to(logits_for_loss.device),
+                    )
+                else:
+                    loss = torch.tensor(0.0, device=hidden_states.device)
+
+                if not self.training:
+                    # 推理时照常输出完整 logits 以支持 generate
+                    logits = self.lm_head(hidden_states).float()
+                else:
+                    # 训练时你如果完全不需要 logits，可以就让 logits = None
+                    logits = None
+
             else:
-                loss_fct = CrossEntropyLoss()
-            shift_logits = shift_logits.view(-1, self.config.vocab_size)
-            shift_labels = shift_labels.view(-1)
-            # Enable model parallelism
-            shift_labels = shift_labels.to(shift_logits.device)
+                # 原来的全量 logits 路径（非 action_loss_only）
+                logits = self.lm_head(hidden_states)
+                logits = logits.float()
 
-            loss = loss_fct(shift_logits, shift_labels)
+                if self.use_weight:
+                    weights = torch.ones(self.config.vocab_size, device=logits.device)
+                    vision_token_range = range(self.bov_token_id, self.eov_token_id + 1)
+                    weights[vision_token_range] = self.vision_loss_weight
+                    loss_fct = CrossEntropyLoss(weight=weights)
+                else:
+                    loss_fct = CrossEntropyLoss()
 
+                shift_logits = logits[..., :-1, :].contiguous()
+                shift_labels = labels[..., 1:].contiguous()
+                shift_logits = shift_logits.view(-1, self.config.vocab_size)
+                shift_labels = shift_labels.view(-1).to(shift_logits.device)
+                loss = loss_fct(shift_logits, shift_labels)
+
+        elif not self.training:
+            logits = self.lm_head(hidden_states).float()
+
+        # 后面返回的部分稍微兼容一下 logits = None 的情况
         if not return_dict:
             output = (logits,) + outputs[1:]
             return (loss,) + output if loss is not None else output
@@ -1928,6 +1953,7 @@ class Emu3Base(Emu3PreTrainedModel):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
+
 
     def prepare_inputs_for_generation(self, input_ids, past_key_values=None, attention_mask=None, inputs_embeds=None, **kwargs):
         if past_key_values is not None:
@@ -1983,6 +2009,24 @@ class Emu3Base(Emu3PreTrainedModel):
         )
         return model_inputs
 
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def set_input_embeddings(self, value):
+        self.model.embed_tokens = value
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    def set_output_embeddings(self, new_embeddings):
+        self.lm_head = new_embeddings
+
+    def set_decoder(self, decoder):
+        self.model = decoder
+
+    def get_decoder(self):
+        return self.model
+
     @staticmethod
     def _reorder_cache(past_key_values, beam_idx):
         reordered_past = ()
@@ -1990,6 +2034,243 @@ class Emu3Base(Emu3PreTrainedModel):
             reordered_past += (
                 tuple(past_state.index_select(0, beam_idx.to(past_state.device)) for past_state in layer_past),)
         return reordered_past
+
+
+class Emu3BaseQuery(Emu3PreTrainedModel):
+    _tied_weights_keys = ["lm_head.weight"]
+
+    def __init__(self, config):
+        super().__init__(config)
+
+        # Base model (the same as in Emu3ForCausalLM)
+        self.model = Emu3Model(config)
+        self.vocab_size = config.vocab_size
+
+        if hasattr(config, "vision_loss_weight"):
+            self.use_weight = True
+            self.vision_loss_weight = config.vision_loss_weight
+            self.eov_token_id = config.eov_token_id
+            self.bov_token_id = config.bov_token_id
+        else:
+            self.use_weight = False
+
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+        self.action_loss_only = True
+        self.boa_token_id = 151844
+        self.eoa_token_id = 151845
+
+        if self.action_loss_only:
+            self.use_weight = True
+            self.vision_loss_weight = 0.0
+            self.eov_token_id = config.eov_token_id
+            self.bov_token_id = config.bov_token_id
+            self.action_token_start_id = 151642 - 2048 + 1
+            self.action_token_end_id = 151642
+
+        self.post_init()
+
+    @add_start_docstrings_to_model_forward(EMU3_INPUTS_DOCSTRING)
+    @replace_return_docstrings(output_type=CausalLMOutputWithPast, config_class=_CONFIG_FOR_DOC)
+    def forward(
+            self,
+            input_ids: torch.LongTensor = None,
+            attention_mask: Optional[torch.Tensor] = None,
+            position_ids: Optional[torch.LongTensor] = None,
+            past_key_values: Optional[List[torch.FloatTensor]] = None,
+            inputs_embeds: Optional[torch.FloatTensor] = None,
+            labels: Optional[torch.LongTensor] = None,
+            action: Optional[torch.Tensor] = None,
+            pre_action: Optional[torch.Tensor] = None,
+            cmd: Optional[torch.Tensor] = None,
+            token=None,
+            use_cache: Optional[bool] = None,
+            output_attentions: Optional[bool] = None,
+            output_hidden_states: Optional[bool] = None,
+            return_dict: Optional[bool] = None,
+    ) -> Union[Tuple, CausalLMOutputWithPast]:
+        r"""
+        Args:
+            labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+                Labels for computing the masked language modeling loss. Indices should either be in `[0, ...,
+                config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
+                (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
+
+        Returns:
+            Example output will be the same as in Emu3ForCausalLM, with the inclusion of MoE-based processing.
+        """
+        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
+        output_hidden_states = (
+            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+        )
+        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+
+        # Decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+        )
+
+        hidden_states = outputs[0]
+
+        seq_len = hidden_states.shape[1]
+
+        loss = None
+        logits = None
+
+        if labels is not None:
+            shift_labels = labels[..., 1:].contiguous()
+            shift_hidden_states = hidden_states[..., :-1, :]
+
+            if self.action_loss_only:
+                # 只对有 label 的位置算 logits
+                active_positions = shift_labels.ne(-100)          # (bs, seq_len-1) bool
+
+                if active_positions.any():
+                    # 选出需要参与 loss 的 hidden 和 label
+                    active_hidden = shift_hidden_states[active_positions] # (N_active, hidden_size)
+                    active_labels = shift_labels[active_positions] # (N_active,)
+
+                    loss_fct = CrossEntropyLoss()
+
+                    # 只对 active_hidden 过 lm_head
+                    logits_for_loss = self.lm_head(active_hidden)
+                    logits_for_loss = logits_for_loss.float()
+
+                    loss = loss_fct(
+                        logits_for_loss.view(-1, self.config.vocab_size),
+                        active_labels.view(-1).to(logits_for_loss.device),
+                    )
+                else:
+                    loss = torch.tensor(0.0, device=hidden_states.device)
+
+                if not self.training:
+                    # 推理时照常输出完整 logits 以支持 generate
+                    logits = self.lm_head(hidden_states).float()
+                else:
+                    # 训练时你如果完全不需要 logits，可以就让 logits = None
+                    logits = None
+
+            else:
+                # 原来的全量 logits 路径（非 action_loss_only）
+                logits = self.lm_head(hidden_states)
+                logits = logits.float()
+
+                if self.use_weight:
+                    weights = torch.ones(self.config.vocab_size, device=logits.device)
+                    vision_token_range = range(self.bov_token_id, self.eov_token_id + 1)
+                    weights[vision_token_range] = self.vision_loss_weight
+                    loss_fct = CrossEntropyLoss(weight=weights)
+                else:
+                    loss_fct = CrossEntropyLoss()
+
+                shift_logits = logits[..., :-1, :].contiguous()
+                shift_labels = labels[..., 1:].contiguous()
+                shift_logits = shift_logits.view(-1, self.config.vocab_size)
+                shift_labels = shift_labels.view(-1).to(shift_logits.device)
+                loss = loss_fct(shift_logits, shift_labels)
+
+        # 后面返回的部分稍微兼容一下 logits = None 的情况
+        if not return_dict:
+            output = (logits,) + outputs[1:]
+            return (loss,) + output if loss is not None else output
+
+        return CausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            past_key_values=outputs.past_key_values,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
+
+
+    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, attention_mask=None, inputs_embeds=None, **kwargs):
+        if past_key_values is not None:
+            if isinstance(past_key_values, Cache):
+                cache_length = past_key_values.get_seq_length()
+                past_length = past_key_values.seen_tokens
+                max_cache_length = past_key_values.get_max_length()
+            else:
+                cache_length = past_length = past_key_values[0][0].shape[2]
+                max_cache_length = None
+
+            # Keep only the unprocessed tokens:
+            # 1 - If the length of the attention_mask exceeds the length of input_ids, then we are in a setting where
+            # some of the inputs are exclusivelly passed as part of the cache (e.g. when passing input_embeds as
+            # input)
+            if attention_mask is not None and attention_mask.shape[1] > input_ids.shape[1]:
+                input_ids = input_ids[:, -(attention_mask.shape[1] - past_length):]
+            # 2 - If the past_length is smaller than input_ids', then input_ids holds all input tokens. We can discard
+            # input_ids based on the past_length.
+            elif past_length < input_ids.shape[1]:
+                input_ids = input_ids[:, past_length:]
+            # 3 - Otherwise (past_length >= input_ids.shape[1]), let's assume input_ids only has unprocessed tokens.
+
+            # If we are about to go beyond the maximum cache length, we need to crop the input attention mask.
+            if (
+                    max_cache_length is not None
+                    and attention_mask is not None
+                    and cache_length + input_ids.shape[1] > max_cache_length
+            ):
+                attention_mask = attention_mask[:, -max_cache_length:]
+
+        position_ids = kwargs.get("position_ids", None)
+        if attention_mask is not None and position_ids is None:
+            # create position_ids on the fly for batch generation
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids.masked_fill_(attention_mask == 0, 1)
+            if past_key_values:
+                position_ids = position_ids[:, -input_ids.shape[1]:]
+
+        # if `inputs_embeds` are passed, we only want to use them in the 1st generation step
+        if inputs_embeds is not None and past_key_values is None:
+            model_inputs = {"inputs_embeds": inputs_embeds}
+        else:
+            model_inputs = {"input_ids": input_ids}
+
+        model_inputs.update(
+            {
+                "position_ids": position_ids,
+                "past_key_values": past_key_values,
+                "use_cache": kwargs.get("use_cache"),
+                "attention_mask": attention_mask,
+            }
+        )
+        return model_inputs
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def set_input_embeddings(self, value):
+        self.model.embed_tokens = value
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    def set_output_embeddings(self, new_embeddings):
+        self.lm_head = new_embeddings
+
+    def set_decoder(self, decoder):
+        self.model = decoder
+
+    def get_decoder(self):
+        return self.model
+
+    @staticmethod
+    def _reorder_cache(past_key_values, beam_idx):
+        reordered_past = ()
+        for layer_past in past_key_values:
+            reordered_past += (
+                tuple(past_state.index_select(0, beam_idx.to(past_state.device)) for past_state in layer_past),)
+        return reordered_past
+
 
 # ============================================================================
 # Emu3Pi0 Model - Pi0.5 style Action Expert Integration

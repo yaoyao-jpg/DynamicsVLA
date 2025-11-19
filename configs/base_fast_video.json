@@ -8,6 +8,7 @@
   "eof_token_id": 151847,
   "eoi_token_id": 151853,
   "eol_token_id": 151846,
+  "fut_token_id": 151841,
   "bod_token_id": 151842,
   "eod_token_id": 151843,
   "eos_token_id": 151850,
@@ -33,5 +34,5 @@
   "_attn_implementation":"flash_attention_2",
   "use_cache": true,
   "vocab_size": 184622,
-  "vision_loss_weight": 0.5
+  "vision_loss_weight": 0.0
 }

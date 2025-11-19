@@ -13,7 +13,7 @@ ACTION_TOKENIZER_PATH='/sda1/shuyao_shang/VLA_Emu_Huawei/pretrained_models/fast'
 NORM_STATS_PATH='/sda1/shuyao_shang/VLA_Emu_Huawei/configs/normalizer_navsim_trainval/norm_stats.json'
 
 # Experiment
-EXP_NAME=train_navsim_ar_grpo_full_ft
+EXP_NAME=train_navsim_ar_grpo_full_ft_lr2e-6
 
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="/sda1/shuyao_shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONPATH"
@@ -66,7 +66,7 @@ export PYTHONPATH="/sda1/shuyao_shang/VLA_Emu_Huawei/reference/Emu3:$PYTHONPATH"
 
 
 # inference
-torchrun --nproc_per_node=${NGPUS} inference/vla/inference_action_navsim_ar_vava.py \
+torchrun --nproc_per_node=${NGPUS} inference/inference_navsim_ar_vava.py \
      --emu_hub logs/${EXP_NAME} \
      --output_dir logs/${EXP_NAME}/json_output \
-     --test_data_pkl /mnt/vdb1/shuyao.shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl
+     --test_data_pkl /sda1/shuyao_shang/VLA_Emu_Huawei/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl

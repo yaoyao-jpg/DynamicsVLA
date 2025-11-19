@@ -8,16 +8,32 @@ MASTER_PORT=23457
 NGPUS=8
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
-CODE_DIR='/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei'
-DATA_DIR='/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei'
+use_l40=True
+
+if [ "$use_l40" == "True" ]; then
+  CODE_DIR='/sda1/shuyao_shang/VLA_Emu_Huawei'
+  DATA_DIR='/sda1/shuyao_shang/VLA_Emu_Huawei'
+  CACHE_PATH=/sda1/shuyao_shang/navsim_workspace/exp/metric_cache_v1
+  CODE_PATH=/sda1/shuyao_shang/VLA_Emu_Huawei
+  PYTHON_NAVSIM_PATH=/sda1/shuyao_shang/miniconda3/envs/navsim/bin/python
+else
+  CODE_DIR='/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei'
+  DATA_DIR='/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei'
+  CACHE_PATH=/mnt/vdb1/yingyan.li/navsim/cache/test_cache/metric_cache
+  CODE_PATH=/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei
+  PYTHON_NAVSIM_PATH=/mnt/vdb1/yingyan.li/anaconda3/envs/navsim/bin/python
+fi
+
 
 DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl"
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 
-EXP_NAME=train_navsim_base_vava_4k_wo_v_loss
+EXP_NAME=train_navsim_base_vava_w_query
+DATA_TYPE=navsim_vava_query
 
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
+export PYTHONPATH=${CODE_DIR}/inference/navsim/navsim:$PYTHONPATH
 
 torchrun \
     --nproc_per_node=${NGPUS} \
@@ -28,9 +44,10 @@ torchrun \
     train/train_base.py \
     --model_name_or_path ${DATA_DIR}/logs/train_nuplan_6va_v0.2_multi_node \
     --model_config_path ${CODE_DIR}/configs/base_fast_video.json \
+    --data_type ${DATA_TYPE} \
     --actions_format fast \
     --action_tokenizer_path ${ACTION_TOKENIZER_PATH} \
-    --deepspeed scripts/sft/zero3_offload.json \
+    --deepspeed scripts/sft/zero3.json \
     --output_dir logs/${EXP_NAME} \
     --learning_rate 8e-5 \
     --null_prompt_prob 0.15 \
@@ -69,7 +86,6 @@ torchrun \
     --eval_accumulation_steps 1 \
     --use_previous_actions True \
     --report_to tensorboard \
-    --data_type navsim_vava \
 
 
 # inference
@@ -77,3 +93,14 @@ torchrun \
       --emu_hub logs/${EXP_NAME} \
       --output_dir logs/${EXP_NAME}/json_output \
       --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl \
+      --data_type ${DATA_TYPE} \
+
+
+# NAVSIM metric
+
+${PYTHON_NAVSIM_PATH} inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
+  train_test_split=navtest \
+  agent=emu_vla_agent \
+  agent.experiment_path=${CODE_PATH}/logs/${EXP_NAME}/json_output \
+  experiment_name=${EXP_NAME} \
+  metric_cache_path=$CACHE_PATH

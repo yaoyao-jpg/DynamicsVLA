@@ -21,8 +21,6 @@ sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3MoE, Emu3MoEConfig, Emu3Pi0, Emu3Pi0Config, \
     Emu3QFormer, Emu3AutoRegressive
 from transformers import AutoModel, Trainer
-from datasets import Emu3WorldModelDataset
-from datasets import Emu3RealRobotDataset
 from datasets import Emu3DrivingDataset
 from datasets import Emu3DrivingVAVADataset, Emu3DrivingVAVA_AR_Dataset
 from torch.utils.data import WeightedRandomSampler, DataLoader
