@@ -28,7 +28,7 @@ fi
 DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl"
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 
-EXP_NAME=train_navsim_base_vava_w_query_aux_fut
+EXP_NAME=train_navsim_base_vava_w_query_aux_bev
 DATA_TYPE=navsim_vava_query
 
 export PYTHONPATH=$(pwd)
@@ -97,7 +97,6 @@ torchrun \
 
 
 # NAVSIM metric
-
 ${PYTHON_NAVSIM_PATH} inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
   train_test_split=navtest \
   agent=emu_vla_agent \

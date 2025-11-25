@@ -123,11 +123,7 @@ def image_level_enc_dec(images, model, processor, save_codes_path, save_recon_pa
             # Save the encoded codes
             img_name = image_paths[start_idx].replace(".jpg", "").replace(".png", "").replace(".jpeg", "")
             np.save(f'{save_codes_path}/{img_name}.npy', codes.detach().cpu().numpy())
-        
-        # recon = recon.view(-1, *recon.shape[2:])
-        # recon_images = processor.postprocess(recon)["pixel_values"]
-        # for idx, im in enumerate(recon_images):
-        #     im.save(f"{save_recon_path}/image_{start_idx + idx:03d}.jpg")
+
 
 
 def image_level_enc(images, image_paths, model, processor, save_codes_path, batch_size=8):
@@ -257,12 +253,6 @@ if __name__ == "__main__":
             # Enumerate all images in the folder
             processed_codes_path = osp.join(VIDEO_CODES_SAVE, video) 
             recon_images_path = osp.join(VIDEO_RECON_SAVE, video)
-            
-            # if os.path.exists(processed_codes_path):
-            #     print(f"Skipping video {video} as it has already been processed.")
-            #     continue
-            # Clip-level encoding and decoding
-            # clip_level_enc_dec(images_enumerated, model, processor, processed_codes_path, recon_images_path)
-            
+
             # Image-level encoding and decoding for all enumerated images
             image_level_enc_dec(images, model, processor, processed_codes_path, recon_images_path, image_paths=image_paths)

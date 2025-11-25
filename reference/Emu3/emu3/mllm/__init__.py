@@ -43,7 +43,8 @@ else:
         "Emu3QFormer",
         "Emu3AutoRegressive",
         "Emu3LatentActionTokenizer_raw_image_based",
-        "Emu3AutoRegressiveDynamicToken"
+        "Emu3AutoRegressiveDynamicToken",
+        "Emu3LatentActionTokenizer_raw_video_based"
     ]
 
 if TYPE_CHECKING:
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
             Emu3AutoRegressive,
             Emu3LatentActionTokenizer_EMU3_token_based,
             Emu3LatentActionTokenizer_raw_image_based,
+            Emu3LatentActionTokenizer_raw_video_based,
             Emu3AutoRegressiveDynamicToken
         )
 

@@ -8,10 +8,10 @@ from torch.utils.data.distributed import DistributedSampler
 from transformers import GenerationConfig, AutoProcessor, LogitsProcessor
 
 
-project_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
-data_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
-# project_root = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei"
-# data_root = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei"
+# project_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
+# data_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
+project_root = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei"
+data_root = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei"
 
 
 train_dir = os.path.join(project_root, "train")
@@ -25,7 +25,7 @@ if emu3_path not in sys.path:
 
 from emu3.mllm import Emu3Base, Emu3Tokenizer
 from train_base import DataArguments
-from datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset
+from datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset
 
 
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):
@@ -109,11 +109,6 @@ def main():
         CONFIG["fast_tokenizer"], trust_remote_code=True
     )
 
-    last_token_id = tokenizer.pad_token_id - 1
-    allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size + 1, last_token_id + 1)) + [151845]
-    logits_processor = [ActionIDConstraintLogitsProcessor(allowed_token_ids)]
-    boa_token_id = tokenizer.encode(tokenizer.boa_token)[0]
-
     os.makedirs(CONFIG["output_dir"], exist_ok=True)
 
     # Build DataArguments and Dataset (matching training navsim_vava setup)
@@ -131,11 +126,25 @@ def main():
         use_flip=False
     )
 
+    last_token_id = tokenizer.pad_token_id - 1
+
+    if "dyn" in data_args.data_type:
+        allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size - 128  + 1, last_token_id + 1)) + [151845] + [151844] + [151843]
+    else:
+        allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size + 1, last_token_id + 1)) + [151845]
+
+    logits_processor = [ActionIDConstraintLogitsProcessor(allowed_token_ids)]
+
+    boa_token_id = tokenizer.encode(tokenizer.boa_token)[0]
+    bod_token_id= tokenizer.encode(tokenizer.bod_token)[0]
+
 
     if data_args.data_type == "navsim" or data_args.data_type == "navsim_vava":
         dataset = Emu3Driving_Navsim_2VA_Dataset(data_args, tokenizer=tokenizer)
     elif data_args.data_type == "navsim_vava_query":
         dataset = Emu3Driving_Navsim_2VA_Query_Dataset(data_args, tokenizer=tokenizer)
+    elif data_args.data_type == "navsim_2dyna":
+        dataset = Emu3Driving_Navsim_2VDynA_Dataset(data_args, tokenizer=tokenizer)
     else:
         raise NotImplementedError
 
@@ -175,7 +184,14 @@ def main():
         boa_positions = (ids_1d == boa_token_id).nonzero(as_tuple=False).flatten()
         if boa_positions.numel() != 2:
             raise ValueError
-        cut_idx = boa_positions[1].item()
+
+        if "dyn" in data_args.data_type:
+            bod_positions = (ids_1d == bod_token_id).nonzero(as_tuple=False).flatten()
+            if bod_positions.numel() != 2:
+                raise ValueError
+            cut_idx = bod_positions[1].item()
+        else:
+            cut_idx = boa_positions[1].item()
 
         prompt_ids = ids_1d[: cut_idx + 1].unsqueeze(0)
         prompt_mask = mask_1d[: cut_idx + 1].unsqueeze(0)
@@ -189,7 +205,7 @@ def main():
             do_sample=False,
         )
         # Drop the prompt and final eos
-        outputs = outputs[:, prompt_ids.shape[-1] : -1]
+        outputs = outputs[:, boa_positions[1].item() + 1 : -1]
 
         processed_outputs = torch.tensor(last_token_id, device=outputs.device) - outputs
         processed_output_list = processed_outputs.cpu().numpy().tolist()

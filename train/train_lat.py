@@ -20,8 +20,8 @@ parent_dir = os.path.dirname(current_dir)
 sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 
 from emu3.mllm import Emu3Tokenizer  # noqa: E402
-from emu3.mllm import Emu3Config, Emu3LatentActionTokenizer_raw_image_based
-from datasets import Emu3Driving_LatentActionTokenizer_raw_image_Dataset  # noqa: E402
+from emu3.mllm import Emu3Config, Emu3LatentActionTokenizer_raw_image_based, Emu3LatentActionTokenizer_raw_video_based
+from datasets import Emu3Driving_LatentActionTokenizer_raw_image_Dataset, Emu3Driving_LatentActionTokenizer_raw_video_Dataset  # noqa: E402
 
 
 class LATTrainer(tf.Trainer):
@@ -153,6 +153,7 @@ class DataArguments:
     action_dim: int = field(default=3)  # Action dimension for Pi0 model
     pre_action_frames: int = field(default=3)
     is_train: bool = field(default=True)
+    data_type: str = field(default="video")
 
 
 @dataclass
@@ -173,7 +174,10 @@ class TrainingArguments(tf.TrainingArguments):
 
 
 def get_dataset(data_args: DataArguments, tokenizer: Emu3Tokenizer):
-    return Emu3Driving_LatentActionTokenizer_raw_image_Dataset(data_args, tokenizer=tokenizer)
+    if data_args.data_type == "video":
+        return Emu3Driving_LatentActionTokenizer_raw_video_Dataset(data_args, tokenizer=tokenizer)
+    else:
+        return Emu3Driving_LatentActionTokenizer_raw_image_Dataset(data_args, tokenizer=tokenizer)
 
 
 def get_dataset_split(full_dataset, test_size: float = 0.01, seed: int = 42) -> Tuple[Subset, Subset]:
@@ -193,8 +197,11 @@ def update_configs(model_config, args, fields):
     for f in fields:
         cross_update(model_config, args, f)
 
-def load_model(model_config: Emu3Config) -> Emu3LatentActionTokenizer_raw_image_based:
-    return Emu3LatentActionTokenizer_raw_image_based(config=model_config)
+def load_model(data_args: DataArguments, model_config: Emu3Config) -> Emu3LatentActionTokenizer_raw_image_based:
+    if data_args.data_type == "video":
+        return Emu3LatentActionTokenizer_raw_video_based(config=model_config)
+    else:
+        return Emu3LatentActionTokenizer_raw_image_based(config=model_config)
 
 
 def train():
@@ -230,7 +237,7 @@ def train():
         model_config.torch_dtype = torch.bfloat16
 
     # Instantiate model
-    model = load_model(model_config)
+    model = load_model(data_args, model_config)
 
     # Trainer setup (logs ce_loss, vq_loss, total_loss per optimizer step)
     trainer = LATTrainer(

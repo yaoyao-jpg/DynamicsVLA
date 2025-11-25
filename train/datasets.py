@@ -11,6 +11,7 @@ import numpy as np
 from typing import List, Union
 from torch.utils.data import Dataset
 from PIL import Image
+import matplotlib.pyplot as plt
 import sys
 import copy
 
@@ -1230,6 +1231,71 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
         }
 
 
+class Emu3Driving_LatentActionTokenizer_raw_video_Dataset(Emu3Driving_LatentActionTokenizer_raw_image_Dataset):
+    """
+    Video variant for latent action tokenizer pretraining.
+    Returns current raw image plus a stack of future raw frames (shape: [T, 3, 144, 256])
+    and cumulative absolute action deltas for each horizon step.
+    """
+
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer", is_train: bool = True):
+        super().__init__(args, tokenizer=tokenizer, is_train=is_train)
+        self.future_T = getattr(args, "future_frames", 4)
+
+    def _sample_cur_idx(self, scene):
+        if self.use_nuplan_data:
+            max_start = len(scene["image"]) - 5 * self.future_T - 1
+        else:
+            max_start = len(scene["image"]) - self.future_T - 1
+
+        if max_start < 0:
+            raise ValueError(f"Not enough frames for horizon {self.future_T}")
+
+        if self.random_pair_sampling:
+            return self.rng.randint(0, max_start)
+
+        return min(3, max_start)
+
+    def __getitem__(self, index: int):
+        len_data = len(self.indices)
+        index = index % len_data
+        real_index = self.indices[index]
+        scene = self.data[real_index]
+
+        cur_idx = self._sample_cur_idx(scene)
+
+        image_tokens_path = scene["image"]
+        prompt = scene["text"][cur_idx]
+
+        img_cur_raw = self.load_raw_image_tensor(image_tokens_path[cur_idx])
+
+        # Collect future raw frames at 0.5s spacing (nuplan uses 0.1s data, so step=5)
+        frame_step = 5 if self.use_nuplan_data else 1
+        fut_frames = []
+        for k in range(1, self.future_T + 1):
+            fut_idx = cur_idx + frame_step * k
+            fut_frames.append(self.load_raw_image_tensor(image_tokens_path[fut_idx]))
+        img_fut_raw_video = torch.stack(fut_frames, dim=0) # [T, 3, 144, 256]
+
+        # Build cumulative absolute action deltas for each horizon k
+        abs_fut_actions = []
+        for k in range(1, self.future_T + 1):
+            if self.use_nuplan_data:
+                rel_actions = scene["action"][cur_idx][:k]
+            else:
+                rel_actions = scene["action"][cur_idx:cur_idx + k]
+            abs_fut_actions.append(self.convert_relative_action_to_global_action(np.array(rel_actions)))
+        abs_fut_actions = torch.tensor(np.stack(abs_fut_actions), dtype=torch.float)
+
+        return {
+            "input_ids": torch.tensor([0]),
+            "img_cur_raw": img_cur_raw, # [3, 144, 256]
+            "img_fut_raw_video": img_fut_raw_video, # [T, 3, 144, 256]
+            "abs_fut_action": abs_fut_actions, #   [T, 3]
+            "cmd": self.prompt2vec[prompt],
+        }
+
+
 class Emu3DrivingNuplan6VADataset(Emu3SFTDataset):
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
         super().__init__(args, tokenizer=tokenizer)
@@ -2004,6 +2070,7 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
 
         When add_dynamic_label is False, labels for this segment are all ignore_index.
         """
+        pad_token = self.tokenizer.encode(self.tokenizer.pad_token)[0]
         dyn_sample = self.wrap_dynamic_sequence(dynamic_ids)
         dyn_mask = torch.ones_like(dyn_sample, dtype=torch.long)
 
@@ -2120,7 +2187,7 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
 
         def map_dyn(lat):
             arr = np.asarray(lat, dtype=np.int64)
-            # assert必须在1-127之间
+            # assert必须在0-127之间
             assert (arr >= 0).all() and (arr <= 127).all(), f"Invalid dynamic latent: {arr}"
             ids = last_dynamic_token_id - torch.tensor(arr, dtype=torch.long)
             return ids.tolist()
@@ -2129,11 +2196,11 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         dyn_ids = map_dyn(dyn_lat)
 
         # 段 1：pre_1s Image + Pre_Action + <bod> pre_dyn <eod> + <boa> pre_action <eoa>（不计 loss）
-        pre_sample = self.append_dynamic_to_sample_with_labels(pre_sample, pre_dyn_ids, add_dynamic_label=False)
+        pre_sample = self.append_dynamic_to_sample_with_labels(pre_sample, pre_dyn_ids, add_dynamic_label=True)
         pre_sample = self.append_action_to_sample_with_labels(pre_sample, pre_action_ids, add_action_label=True)
 
         # 段 2：当前 Image + Pre_Action + <bod> dyn <eod> + <boa> action <eoa>（仅此段 action 监督）
-        sample = self.append_dynamic_to_sample_with_labels(sample, dyn_ids, add_dynamic_label=False)
+        sample = self.append_dynamic_to_sample_with_labels(sample, dyn_ids, add_dynamic_label=True)
         sample = self.append_action_to_sample_with_labels(sample, action_ids, add_action_label=True)
 
         # 拼接 pre_1s 段和当前段
@@ -2179,6 +2246,15 @@ class Emu3Driving_Navsim_2VA_Query_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         fut_ids = [fut_id] * self.query_num
         seq = [bod_id] + fut_ids + [eod_id]
         return torch.tensor(seq, dtype=torch.long)
+
+    def get_fut_image(self, npy_path):
+        scene = os.path.basename(os.path.dirname(npy_path))
+        stem = os.path.splitext(os.path.basename(npy_path))[0]
+        base = " /sda1/shuyao_shang/VLA_Emu_Huawei/data/nuplan/processed_data/vq_codes_low_res_corrected_merge"
+        fut_npy_path =  os.path.join(base, scene, f"{stem}.npy")
+        fut_frame = np.load(fut_npy_path).reshape(1, 18, 32)
+        fut_img_tensor = torch.from_numpy(fut_frame)  # [1, 18, 32]
+        return fut_img_tensor
 
     def __getitem__(self, index: int):
         scene = self.data[index]
@@ -2307,9 +2383,16 @@ class Emu3Driving_Navsim_2VA_Query_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         sample["token"] = token
 
         # 添加未来的image_tokens
-        fut_image, _ = self.frames_to_tensor(image_tokens_path, action_prompt=action, action_len=8, start_idx=5) # [1, 18, 32]
-        vision_start_idx = 151854
-        fut_image = fut_image.flatten() - vision_start_idx # [576], ID in [0, 32767]
+        fut_image = self.get_fut_image(image_tokens_path[5]) # tensor [1, 18, 32]
+        fut_image = fut_image.flatten()
         sample["fut_image"] = torch.tensor(fut_image, dtype=torch.long) # [576,]
+
+        # 添加BEV图片
+        bev_token = scene.get("token", None)
+        if bev_token is not None:
+            bev_label = np.load(f"/sda1/shuyao_shang/navsim_workspace/dataset/BEV_maps/{bev_token}.npy")
+        else:
+            bev_label = np.zeros(0)
+        sample["bev_image"] = torch.tensor(bev_label, dtype=torch.long) # [128, 256]
 
         return sample
