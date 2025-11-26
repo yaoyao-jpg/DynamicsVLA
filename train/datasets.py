@@ -1449,6 +1449,7 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
         self.action_hz = args.action_hz if hasattr(args, 'action_hz') else 2  # action采样频率，默认2hz
         self.va_pair_num = args.va_pair_num if hasattr(args, 'va_pair_num') else 6  # 每个样本的视觉-动作对数量
         self.num_latent_tokens = args.num_latent_tokens if hasattr(args, 'num_latent_tokens') else 8
+        self.interval = args.interval if hasattr(args, 'interval') else 20
 
     def wrap_dynamic_sequence(self, dynamic_ids: List[int]) -> torch.Tensor:
         dyn_begin = self.tokenizer.encode(self.tokenizer.bod_token)[0]
@@ -1493,12 +1494,12 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
     def __getitem__(self, index: int):
         scene = self.data[index]
 
-        start_idx = 15  # TODO: hard code
-        end_idx = len(scene["text"]) - 10 * self.va_pair_num
+        start_idx = 15  # hard code
+        end_idx = len(scene["text"]) - self.interval * self.va_pair_num
 
         cur_idx = self.rng.randint(start_idx, end_idx - 1)
 
-        idx_list = [cur_idx + 10 * i for i in range(self.va_pair_num)]
+        idx_list = [cur_idx + self.interval * i for i in range(self.va_pair_num)]
 
         image_tokens_path = scene["image"]
 
@@ -1510,8 +1511,9 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
         for i, idx in enumerate(idx_list):
             action = scene["action"]
             prompt = scene["text"][idx]
-            image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, action_prompt=action,
-                                                                cur_idx=idx)  # image_tokens: [1, 18, 32], action_tokens: [2, 3]
+
+            # image_tokens: [1, 18, 32], action_tokens: [2, 3]
+            image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, action_prompt=action, cur_idx=idx)
 
             action_ids = self.action_tokenizer(action_tokens)[0]
             self.last_vocab_idx = self.tokenizer.pad_token_id - 1
@@ -1524,12 +1526,7 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
                 input = prompt + image_prompt
 
             # sample变成 [Text, Image]
-            sample = self.tokenizer(
-                input,
-                padding=False,
-                return_token_type_ids=False,
-                return_tensors="pt",
-            )
+            sample = self.tokenizer(input, padding=False, return_token_type_ids=False, return_tensors="pt")
             labels = sample["input_ids"]
 
             sample["labels"] = labels
@@ -1550,23 +1547,20 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
             previous_action_sample = torch.tensor(previous_action_ids, dtype=torch.long)
 
             previous_action_mask = torch.ones_like(previous_action_sample, dtype=torch.long)
-            previous_action_label = torch.full_like(previous_action_sample, fill_value=self.args.ignore_index,
-                                                    dtype=torch.long)
+            previous_action_label = torch.full_like(previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
 
             # sample变成 [Text, Image, Previous_Action]
-            for key, value in zip(["input_ids", "attention_mask", "labels"],
-                                  [previous_action_sample, previous_action_mask, previous_action_label]):
+            for key, value in zip(["input_ids", "attention_mask", "labels"], [previous_action_sample, previous_action_mask, previous_action_label]):
                 sample[key] = torch.cat([sample[key], value], dim=-1)
 
-            # 追加 Dynamic 段：[<bod>, Dynamic, <eod>]
+            # 计算 Dynamic 段：[<bod>, Dynamic, <eod>]
             dyn_indices = scene["dynamic"][idx]  # shape: (Q,)
             # 过滤无效项（若存在 -1）
             if isinstance(dyn_indices, list):
                 dyn_indices = np.array(dyn_indices)
             dyn_indices = dyn_indices.astype(np.int64)
             # 要求必须都是0-127的值
-            assert np.all(dyn_indices >= 0) and np.all(
-                dyn_indices <= 127), f"Dynamic indices must be in the range of 0-127, but got {dyn_indices}"
+            assert np.all(dyn_indices >= 0) and np.all(dyn_indices <= 127), f"Dynamic indices must be in the range of 0-127, but got {dyn_indices}"
             # 要求shape必须为self.num_latent_tokens
             assert dyn_indices.shape[0] == self.num_latent_tokens, "Latent code shape mismatch!"
 
@@ -1591,18 +1585,13 @@ class Emu3DrivingNuplan6VDynADataset(Emu3SFTDataset):
         sample['labels'] = torch.cat(all_labels, dim=-1)
         sample['attention_mask'] = torch.cat(all_attention_masks, dim=-1)
 
-        sample = self.tokenizer.pad(
-            sample,
-            padding="max_length",
-            return_tensors="pt"
-        )
+        sample = self.tokenizer.pad(sample, padding="max_length", return_tensors="pt")
 
         for k, v in sample.items():
             sample[k] = v.squeeze(0)
 
         if "labels" in sample:
-            sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length,
-                                               self.args.ignore_index)
+            sample["labels"] = self.pad_tensor(sample["labels"], self.tokenizer.model_max_length, self.args.ignore_index)
 
         return sample
 
@@ -2236,7 +2225,7 @@ class Emu3Driving_Navsim_2VA_Query_Dataset(Emu3Driving_Navsim_2VA_Dataset):
     """
 
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
-        self.query_num = 64
+        self.query_num = 256
         super().__init__(args, tokenizer=tokenizer)
 
     def _build_query_sequence(self) -> torch.Tensor:

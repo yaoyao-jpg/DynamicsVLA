@@ -36,56 +36,56 @@ export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
 export PYTHONPATH=${CODE_DIR}/inference/navsim/navsim:$PYTHONPATH
 
 torchrun \
-    --nproc_per_node=${NGPUS} \
-    --nnodes=1 \
-    --node_rank=${RANK} \
-    --master_addr=${MASTER_ADDR} \
-    --master_port=${MASTER_PORT} \
-    train/train_base_query.py \
-    --model_name_or_path ${DATA_DIR}/logs/train_nuplan_6va_v0.2_multi_node \
-    --model_config_path ${CODE_DIR}/configs/base_fast_video.json \
-    --data_type ${DATA_TYPE} \
-    --actions_format fast \
-    --action_tokenizer_path ${ACTION_TOKENIZER_PATH} \
-    --deepspeed scripts/sft/zero3.json \
-    --output_dir logs/${EXP_NAME} \
-    --learning_rate 8e-5 \
-    --null_prompt_prob 0.15 \
-    --weight_decay 0.1 \
-    --min_learning_rate 1e-6 \
-    --max_grad_norm 5.0 \
-    --adam_beta1 0.9 \
-    --adam_beta2 0.95 \
-    --adam_epsilon 1e-6 \
-    --bf16 True \
-    --tf32 True \
-    --data_path ${DATAPATH} \
-    --max_steps 4300 \
-    --dataloader_num_workers 12 \
-    --lr_scheduler_type cosine_with_min_lr \
-    --warmup_steps 100 \
-    --per_device_train_batch_size 6 \
-    --frames 1 \
-    --action_frames 8 \
-    --max_position_embeddings 1400 \
-    --seed 42 \
-    --logging_steps 10 \
-    --gradient_checkpointing True \
-    --gradient_accumulation_steps 1 \
-    --save_strategy no \
-    --save_steps 20000000 \
-    --eval_strategy no \
-    --apply_loss_on_only_vision True \
-    --apply_loss_on_only_action False \
-    --actions True \
-    --use_gripper False \
-    --driving True \
-    --evaluation_strategy no \
-    --eval_steps 40000000 \
-    --per_device_eval_batch_size 4 \
-    --eval_accumulation_steps 1 \
-    --use_previous_actions True \
-    --report_to tensorboard \
+   --nproc_per_node=${NGPUS} \
+   --nnodes=1 \
+   --node_rank=${RANK} \
+   --master_addr=${MASTER_ADDR} \
+   --master_port=${MASTER_PORT} \
+   train/train_base_query.py \
+   --model_name_or_path ${DATA_DIR}/logs/train_nuplan_6va_v0.2_multi_node \
+   --model_config_path ${CODE_DIR}/configs/base_fast_video.json \
+   --data_type ${DATA_TYPE} \
+   --actions_format fast \
+   --action_tokenizer_path ${ACTION_TOKENIZER_PATH} \
+   --deepspeed scripts/sft/zero3.json \
+   --output_dir logs/${EXP_NAME} \
+   --learning_rate 8e-5 \
+   --null_prompt_prob 0.15 \
+   --weight_decay 0.1 \
+   --min_learning_rate 1e-6 \
+   --max_grad_norm 5.0 \
+   --adam_beta1 0.9 \
+   --adam_beta2 0.95 \
+   --adam_epsilon 1e-6 \
+   --bf16 True \
+   --tf32 True \
+   --data_path ${DATAPATH} \
+   --max_steps 4300 \
+   --dataloader_num_workers 12 \
+   --lr_scheduler_type cosine_with_min_lr \
+   --warmup_steps 100 \
+   --per_device_train_batch_size 6 \
+   --frames 1 \
+   --action_frames 8 \
+   --max_position_embeddings 1500 \
+   --seed 42 \
+   --logging_steps 10 \
+   --gradient_checkpointing True \
+   --gradient_accumulation_steps 1 \
+   --save_strategy no \
+   --save_steps 20000000 \
+   --eval_strategy no \
+   --apply_loss_on_only_vision True \
+   --apply_loss_on_only_action False \
+   --actions True \
+   --use_gripper False \
+   --driving True \
+   --evaluation_strategy no \
+   --eval_steps 40000000 \
+   --per_device_eval_batch_size 4 \
+   --eval_accumulation_steps 1 \
+   --use_previous_actions True \
+   --report_to tensorboard \
 
 
 # inference
@@ -97,6 +97,12 @@ torchrun \
 
 
 # NAVSIM metric
+export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
+export NUPLAN_MAPS_ROOT="/sda1/shuyao_shang/navsim_workspace/dataset/maps"
+export NAVSIM_EXP_ROOT="/sda1/shuyao_shang/navsim_workspace/exp"
+export NAVSIM_DEVKIT_ROOT="/sda1/shuyao_shang/VLA_Emu_Huawei/inference/navsim/navsim"
+export OPENSCENE_DATA_ROOT="/sda1/shuyao_shang/navsim_workspace/dataset"
+
 ${PYTHON_NAVSIM_PATH} inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
   train_test_split=navtest \
   agent=emu_vla_agent \

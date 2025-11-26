@@ -2090,11 +2090,11 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
 
         # BEV segmentation head (from future tokens)
         if self.use_bev_loss:
-            self.aux_bev_loss_weight = 1.0
+            self.aux_bev_loss_weight = 0.5
 
             bev_mid_channels = 256
-            self.bev_h = 8
-            self.bev_w = 8
+            self.bev_h = 16
+            self.bev_w = 16
             self.bev_num_classes = 7
             self.bev_mid_channels = bev_mid_channels
 
@@ -2111,7 +2111,6 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
                     nn.ReLU(inplace=True),
                 )
 
-            self.bev_block_8 = _make_block()          # 8x8
             self.bev_block_16 = _make_block()         # 16x16
             self.bev_block_32_64 = _make_block()      # 32x64
             self.bev_block_64_128 = _make_block()     # 64x128
@@ -2119,11 +2118,6 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
 
             # Classification head: mid_channels -> num_classes
             self.bev_cls = nn.Conv2d(bev_mid_channels, self.bev_num_classes, kernel_size=1)
-
-            # Focal loss hyperparameters for BEV
-            self.focal_alpha0 = 0.5
-            self.focal_gamma = 2.0
-            self.focal_epsilon = 1e-6
 
         self.post_init()
 
@@ -2247,7 +2241,7 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             fut_counts = fut_mask.sum(dim=1)  # [B]
             n_fut = int(fut_counts[0].item())
 
-            # 取出 backbone 在 <fut> 位置的 hidden
+            # 1) 取出 backbone 在 <fut> 位置的 hidden
             fut_hidden = hidden_states[fut_mask].view(bsz, n_fut, hidden_states.size(-1))  # [B, n, d_model]
 
             if self.use_img_loss:
@@ -2305,16 +2299,12 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
                 x = fut_hidden_1024.permute(0, 2, 1).contiguous()  # [B, C, N]
                 x = x.view(B, C, self.bev_h, self.bev_w)
 
-                # 1) channel projection
+                # 2) channel projection
                 x = self.bev_proj(x)
                 x = self.bev_proj_bn(x)
-                x = self.bev_proj_act(x)  # [B, mid, 8, 8]
+                x = self.bev_proj_act(x)  # [B, mid, 16, 16]
 
-                # 2) 8x8 conv
-                x = self.bev_block_8(x) # [B, mid, 8, 8]
-
-                # 3) 8x8 -> 16x16
-                x = F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False) # [B, mid, 16, 16]
+                # # 3) 8x8 -> 16x16
                 x = self.bev_block_16(x) # [B, mid, 16, 16]
 
                 # 4) 16x16 -> 32x64
@@ -2333,8 +2323,6 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
                 bev_logits = self.bev_cls(x) # [B, num_classes, 128, 256]
 
                 bev_targets = bev_image.long().to(bev_logits.device) # [B, 128, 256]
-                # bev_loss = self._compute_bev_focal_loss(bev_logits, bev_targets)
-                # 用普通的CE loss
                 bev_loss = F.cross_entropy(bev_logits, bev_targets)
 
                 if loss is None:
@@ -2354,28 +2342,6 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
-
-
-    def _compute_bev_focal_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """
-        Focal loss for BEV segmentation.
-        logits: [B, C, H, W], targets: [B, H, W] with class ids in [0, C-1].
-        """
-        # Standard per-pixel cross entropy
-        ce_loss = F.cross_entropy(logits, targets, reduction="none")  # [B, H, W]
-
-        # pt = exp(-ce), clamp for numerical stability
-        pt = torch.exp(-ce_loss).clamp(min=self.focal_epsilon)
-
-        # Focal modulating factor
-        focal_loss = (1.0 - pt) ** self.focal_gamma * ce_loss
-
-        # Per-class alpha: only class 0 gets 0.5, others 1.0
-        alpha_t = torch.ones_like(targets, dtype=torch.float32, device=logits.device)
-        alpha_t = alpha_t.masked_fill(targets == 0, self.focal_alpha0)
-
-        focal_loss = alpha_t * focal_loss
-        return focal_loss.mean()
 
     def _init_weights(self, module):
         std = self.config.initializer_range
@@ -2770,22 +2736,6 @@ class Emu3Pi0(Emu3PreTrainedModel):
                 with shared attention between VLM and action expert.
 
         Returns:
-
-        Example:
-
-        ```python
-        >>> import torch
-        >>> from reference.Emu3.emu3.mllm.modeling_emu3 import Emu3Pi0
-        >>> from reference.Emu3.emu3.mllm.configuration_emu3 import Emu3Config
-
-        >>> # Training with actions (interleaved shared attention)
-        >>> config = Emu3Config() # Ensure VLM and Action configs are compatible for shared attention
-        >>> model = Emu3Pi0(config)
-        >>> input_ids = torch.randint(0, 1000, (2, 32))
-        >>> action_gt = torch.randn(2, model.action_frames, config.action_dim if hasattr(config, 'action_dim') else 7)
-        >>> outputs = model(input_ids=input_ids, action=action_gt, labels=input_ids)
-        >>> loss = outputs.loss  # Combined VLM loss + action loss
-        ```
         """
 
         # use_cache is not typically used in this shared attention training path, set to False by default or ignored.
