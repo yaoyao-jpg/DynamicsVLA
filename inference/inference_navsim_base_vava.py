@@ -185,13 +185,13 @@ def main():
         if boa_positions.numel() != 2:
             raise ValueError
 
-        if "dyn" in data_args.data_type:
-            bod_positions = (ids_1d == bod_token_id).nonzero(as_tuple=False).flatten()
-            if bod_positions.numel() != 2:
-                raise ValueError
-            cut_idx = bod_positions[1].item()
-        else:
-            cut_idx = boa_positions[1].item()
+        # if "dyn" in data_args.data_type:
+        #     bod_positions = (ids_1d == bod_token_id).nonzero(as_tuple=False).flatten()
+        #     if bod_positions.numel() != 2:
+        #         raise ValueError
+        #     cut_idx = bod_positions[1].item()
+        # else:
+        cut_idx = boa_positions[1].item()
 
         prompt_ids = ids_1d[: cut_idx + 1].unsqueeze(0)
         prompt_mask = mask_1d[: cut_idx + 1].unsqueeze(0)

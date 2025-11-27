@@ -2214,6 +2214,163 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         return sample
 
 
+class Emu3Driving_Navsim_2VDynA_interleave_Dataset(Emu3Driving_Navsim_2VA_Dataset):
+    """
+    Navsim 2V-Dyn-A interleave 数据集：
+    段1与原版相同，段2拆为4个子段（3->5, 5->7, 7->9, 9->11）：
+    <bod> dyn_3_5 <eod> <boa> act_3_5 <eoa> <bod> dyn_5_7 <eod> <boa> act_5_7 <eoa> ...
+    """
+
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
+        super().__init__(args, tokenizer=tokenizer)
+
+    def wrap_dynamic_sequence(self, dynamic_ids: List[int]) -> torch.Tensor:
+        dyn_begin = self.tokenizer.encode(self.tokenizer.bod_token)[0]
+        dyn_end = self.tokenizer.encode(self.tokenizer.eod_token)[0]
+        wrapped = [dyn_begin] + list(dynamic_ids) + [dyn_end]
+        return torch.tensor(wrapped, dtype=torch.long)
+
+    def append_dynamic_to_sample_with_labels(self, sample, dynamic_ids: List[int], add_dynamic_label: bool = False):
+        dyn_sample = self.wrap_dynamic_sequence(dynamic_ids)
+        dyn_mask = torch.ones_like(dyn_sample, dtype=torch.long)
+        if add_dynamic_label:
+            dyn_labels = dyn_sample.clone()
+        else:
+            dyn_labels = torch.full_like(dyn_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+        for key, value in zip(["input_ids", "attention_mask", "labels"], [dyn_sample, dyn_mask, dyn_labels]):
+            sample[key] = torch.cat([sample[key], value], dim=-1)
+        return sample
+
+    def __getitem__(self, index: int):
+        scene = self.data[index]
+
+        token = scene.get("token", None)
+        if token is not None:
+            b = bytes.fromhex(token)
+            token = torch.tensor(list(b), dtype=torch.uint8)
+        else:
+            token = torch.zeros(8, dtype=torch.uint8)
+
+        prompt = scene["text"][self.cur_idx]
+        image_tokens_path = scene["image"]
+        pre_prompt = scene["pre_1s_text"][self.cur_idx]
+        pre_image_tokens_path = scene["pre_1s_image"]
+
+        action = scene["action"]
+        pre_action = scene["pre_1s_action"]
+        pre_dyn_lat = scene["pre_dyn_lat"]
+        dyn_lat = scene["dyn_lat"]  # 32 -> 4x8
+
+        image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, action_prompt=action, action_len=8)
+        pre_image_tokens, pre_action_tokens = self.frames_to_tensor(pre_image_tokens_path, action_prompt=pre_action, action_len=2)
+        pre_action_tokens = np.array(pre_action_tokens)
+
+        if isinstance(action_tokens, list):
+            tensor_list = [torch.tensor(item).unsqueeze(0) for item in action_tokens]
+            action_tokens = torch.cat(tensor_list, dim=0)
+        if isinstance(pre_action_tokens, list):
+            pre_tensor_list = [torch.tensor(item).unsqueeze(0) for item in pre_action_tokens]
+            pre_action_tokens = torch.cat(pre_tensor_list, dim=0)
+
+        self.last_vocab_idx = self.tokenizer.pad_token_id - 1
+        pre_action_ids = self.action_tokenizer(pre_action_tokens)[0]
+        pre_action_ids = [self.last_vocab_idx - id for id in pre_action_ids]
+
+        image_prompt = self.format_video_prompt(image_tokens)
+        input_text = prompt + image_prompt
+        pre_image_prompt = self.format_video_prompt(pre_image_tokens)
+        pre_input_text = self.tokenizer.bos_token + pre_prompt + pre_image_prompt
+
+        sample = self.tokenizer(input_text, padding=False, return_token_type_ids=False, return_tensors="pt")
+        labels = sample["input_ids"]
+        labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels, self.args.ignore_index)
+        sample["labels"] = labels
+        for k, v in sample.items():
+            sample[k] = v.squeeze(0)
+
+        pre_sample = self.tokenizer(pre_input_text, padding=False, return_token_type_ids=False, return_tensors="pt")
+        pre_labels = pre_sample["input_ids"]
+        pre_labels = torch.where(torch.logical_and(pre_labels >= self.bov, pre_labels <= self.eov), pre_labels, self.args.ignore_index)
+        pre_sample["labels"] = pre_labels
+        for k, v in pre_sample.items():
+            pre_sample[k] = v.squeeze(0)
+
+        previous_actions = action[0:self.cur_idx]
+        previous_action_ids = self.action_tokenizer(previous_actions)[0]
+        previous_action_ids = [self.last_vocab_idx - id for id in previous_action_ids]
+
+        previous_action_sample = torch.tensor(previous_action_ids, dtype=torch.long)
+        previous_action_mask = torch.ones_like(previous_action_sample, dtype=torch.long)
+        previous_action_label = torch.full_like(previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+        pre_previous_actions = np.array(pre_action[0:self.cur_idx])
+        pre_previous_action_ids = self.action_tokenizer(pre_previous_actions)[0]
+        pre_previous_action_ids = [self.last_vocab_idx - id for id in pre_previous_action_ids]
+
+        pre_previous_action_sample = torch.tensor(pre_previous_action_ids, dtype=torch.long)
+        pre_previous_action_mask = torch.ones_like(pre_previous_action_sample, dtype=torch.long)
+        pre_previous_action_label = torch.full_like(pre_previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+        for key, value in zip(["input_ids", "attention_mask", "labels"], [previous_action_sample, previous_action_mask, previous_action_label]):
+            sample[key] = torch.cat([sample[key], value], dim=-1)
+
+        for key, value in zip(["input_ids", "attention_mask", "labels"], [pre_previous_action_sample, pre_previous_action_mask, pre_previous_action_label]):
+            pre_sample[key] = torch.cat([pre_sample[key], value], dim=-1)
+
+        if self.apply_loss_on_only_action:
+            sample["labels"] = torch.full_like(sample["labels"], self.args.ignore_index)
+            pre_sample["labels"] = torch.full_like(pre_sample["labels"], self.args.ignore_index)
+
+        pad_id = getattr(self.tokenizer, "pad_token_id", 151643)
+        last_action_token_id = pad_id - 1
+        action_vocab_size = 2048
+        last_dynamic_token_id = last_action_token_id - action_vocab_size
+
+        def map_dyn(lat):
+            arr = np.asarray(lat, dtype=np.int64)
+            assert (arr >= 0).all() and (arr <= 127).all(), f"Invalid dynamic latent: {arr}"
+            ids = last_dynamic_token_id - torch.tensor(arr, dtype=torch.long)
+            return ids.tolist()
+
+        pre_dyn_ids = map_dyn(pre_dyn_lat)
+        dyn_lat = np.asarray(dyn_lat, dtype=np.int64)
+        dyn_segments = [dyn_lat[i * 8:(i + 1) * 8] for i in range(4)]
+        dyn_ids_list = [map_dyn(seg) for seg in dyn_segments]
+
+        pre_sample = self.append_dynamic_to_sample_with_labels(pre_sample, pre_dyn_ids, add_dynamic_label=True)
+        pre_sample = self.append_action_to_sample_with_labels(pre_sample, pre_action_ids, add_action_label=True)
+
+        if isinstance(action_tokens, torch.Tensor):
+            act_np = action_tokens.detach().cpu().numpy()
+        else:
+            act_np = np.array(action_tokens)
+        act_segments = [act_np[i * 2:(i + 1) * 2] for i in range(4)]
+
+        for dyn_ids, act_seg in zip(dyn_ids_list, act_segments):
+            act_seg_tensor = torch.tensor(act_seg, dtype=torch.float)
+            act_ids = self.action_tokenizer(act_seg_tensor)[0]
+            act_ids = [self.last_vocab_idx - id for id in act_ids]
+
+            sample = self.append_dynamic_to_sample_with_labels(sample, dyn_ids, add_dynamic_label=True)
+            sample = self.append_action_to_sample_with_labels(sample, act_ids, add_action_label=True)
+
+        for k, _ in sample.items():
+            sample[k] = torch.cat([pre_sample[k], sample[k]], dim=-1)
+
+        sample["action"] = torch.tensor(action_tokens, dtype=torch.float)
+        sample["pre_action"] = torch.tensor(np.array(action[0:self.cur_idx]), dtype=torch.float)
+        sample["cmd"] = self.prompt2vec[prompt]
+
+        sample = self.tokenizer.pad(sample, padding="max_length", return_tensors="pt")
+        for k, v in sample.items():
+            sample[k] = v.squeeze(0)
+        sample["labels"] = self.pad_tensor(sample["labels"],self.tokenizer.model_max_length,self.args.ignore_index)
+        sample["token"] = token
+
+        return sample
+
+
 class Emu3Driving_Navsim_2VA_Query_Dataset(Emu3Driving_Navsim_2VA_Dataset):
     """
     Navsim 2VA Query 数据集：

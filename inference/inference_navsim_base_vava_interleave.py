@@ -1,0 +1,263 @@
+import os, sys, yaml, json, pickle, argparse
+import torch
+import torch.distributed as dist
+import numpy as np
+from tqdm import tqdm
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+from transformers import GenerationConfig, AutoProcessor, LogitsProcessor
+
+
+# project_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
+# data_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
+project_root = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei"
+data_root = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei"
+
+
+train_dir = os.path.join(project_root, "train")
+if train_dir not in sys.path:
+    sys.path.insert(0, train_dir)
+
+# Add the 'reference/Emu3' directory for Emu3 models
+emu3_path = os.path.join(project_root, "reference", "Emu3")
+if emu3_path not in sys.path:
+    sys.path.insert(0, emu3_path)
+
+from emu3.mllm import Emu3Base, Emu3Tokenizer
+from train_base import DataArguments
+from datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset, Emu3Driving_Navsim_2VDynA_interleave_Dataset
+
+
+class ActionIDConstraintLogitsProcessor(LogitsProcessor):
+    def __init__(self, allowed_token_ids):
+        self.allowed_token_ids = allowed_token_ids
+
+    def __call__(self, input_ids, scores):
+        mask = torch.zeros_like(scores, dtype=torch.bool)
+        if scores.ndim == 2:
+            mask[:, self.allowed_token_ids] = True
+        else:
+            mask[self.allowed_token_ids] = True
+        scores[~mask] = -float("inf")
+        return scores
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--emu_hub", required=True, type=str)
+    parser.add_argument("--output_dir", required=True, type=str)
+    parser.add_argument("--train_meta_pkl", required=True, type=str)
+    parser.add_argument("--input_num_frame", type=int, default=1)
+    parser.add_argument("--data_type", type=str, default="navsim_vava")
+    return parser.parse_args()
+
+
+def setup_distributed():
+    dist.init_process_group(backend="nccl")
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    return rank, world_size
+
+
+def main():
+    args = parse_args()
+
+    CONFIG = {
+        "emu_hub": args.emu_hub,
+        "output_dir": args.output_dir,
+        "train_meta_pkl": args.train_meta_pkl,
+        "vq_hub": f"{data_root}/pretrained_models/Emu3-Stage1",
+        "vision_hub": f"{data_root}/pretrained_models/Emu3-VisionTokenizer",
+        "fast_tokenizer": f"{data_root}/pretrained_models/fast",
+        "norm_config": f"{data_root}/configs/normalizer_navsim_trainval/norm_stats.json",
+        "token_yaml": f"{data_root}/data/navsim/processed_data/scene_files/scene_filter/navtest.yaml",
+    }
+
+    action_predict_frame = 8
+    DEBUG = True
+
+    rank, world_size = setup_distributed()
+    device = f"cuda:{rank}"
+
+    with open(CONFIG["token_yaml"], "r") as f:
+        token_list = yaml.safe_load(f)["tokens"]
+
+    norm_cfg = json.load(open(CONFIG["norm_config"], "r"))
+    action_low = torch.tensor(norm_cfg["norm_stats"]["libero"]["q01"]).to(device)
+    action_high = torch.tensor(norm_cfg["norm_stats"]["libero"]["q99"]).to(device)
+
+    model = (
+        Emu3Base.from_pretrained(
+            CONFIG["emu_hub"],
+            torch_dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            trust_remote_code=True,
+        )
+        .to(device)
+        .eval()
+    )
+
+    GENERATION_CONFIG = GenerationConfig(
+        pad_token_id=model.config.pad_token_id,
+        bos_token_id=model.config.bos_token_id,
+        eos_token_id=151845,  # <eoa> token
+        do_sample=False,
+    )
+
+    tokenizer = Emu3Tokenizer.from_pretrained(CONFIG["vq_hub"], model_max_length=1400, use_fast=False)
+    action_tokenizer = AutoProcessor.from_pretrained(
+        CONFIG["fast_tokenizer"], trust_remote_code=True
+    )
+
+    os.makedirs(CONFIG["output_dir"], exist_ok=True)
+
+    # Build DataArguments and Dataset (matching training navsim_vava setup)
+    data_args = DataArguments(
+        data_path=CONFIG["train_meta_pkl"],
+        actions=True,
+        driving=True,
+        use_previous_actions=True,
+        actions_format="fast",
+        action_tokenizer_path=CONFIG["fast_tokenizer"],
+        frames=1,
+        action_frames=action_predict_frame,
+        cur_frame_idx=3,
+        data_type=args.data_type,
+        use_flip=False
+    )
+
+    last_token_id = tokenizer.pad_token_id - 1
+    boa_token_id = tokenizer.encode(tokenizer.boa_token)[0]
+    eoa_token_id = tokenizer.encode(tokenizer.eoa_token)[0]
+    bod_token_id = tokenizer.encode(tokenizer.bod_token)[0]
+    eod_token_id = tokenizer.encode(tokenizer.eod_token)[0]
+
+    allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size - 128  + 1, last_token_id + 1)) + [boa_token_id, eoa_token_id, bod_token_id, eod_token_id]
+
+    logits_processor = [ActionIDConstraintLogitsProcessor(allowed_token_ids)]
+
+    if data_args.data_type == "navsim_2dyna_interleave":
+        dataset = Emu3Driving_Navsim_2VDynA_interleave_Dataset(data_args, tokenizer=tokenizer)
+    else:
+        raise NotImplementedError
+
+    sampler = DistributedSampler(
+        dataset, num_replicas=world_size, rank=rank, shuffle=False
+    )
+    dataloader = DataLoader(
+        dataset,
+        batch_size=1,
+        sampler=sampler,
+        num_workers=12,
+        pin_memory=True,
+        collate_fn=getattr(dataset, "collate_fn", None),
+    )
+
+    rank_indices = list(sampler)
+    pbar = tqdm(
+        zip(dataloader, rank_indices),
+        total=len(rank_indices),
+        desc=f"Rank {rank}",
+        position=rank,
+    )
+
+    for batch, original_idx in pbar:
+        # Move tensors to device
+        for key, value in batch.items():
+            if isinstance(value, torch.Tensor):
+                batch[key] = value.to(device)
+
+        input_ids = batch["input_ids"]  # [1, L]
+        attention_mask = batch["attention_mask"]  # [1, L]
+
+        ids_1d = input_ids[0]
+        mask_1d = attention_mask[0]
+
+        # Find boa positions and cut at the second boa (inclusive)
+        boa_positions = (ids_1d == boa_token_id).nonzero(as_tuple=False).flatten()
+        if boa_positions.numel() != 2:
+            raise ValueError
+
+        bod_positions = (ids_1d == bod_token_id).nonzero(as_tuple=False).flatten()
+        if bod_positions.numel() != 2:
+            raise ValueError
+        cut_idx = bod_positions[1].item()
+
+        prompt_ids = ids_1d[: cut_idx + 1].unsqueeze(0)
+        prompt_mask = mask_1d[: cut_idx + 1].unsqueeze(0)
+
+        outputs = model.generate(
+            prompt_ids,
+            GENERATION_CONFIG,
+            max_new_tokens=70,
+            logits_processor=logits_processor,
+            attention_mask=prompt_mask,
+            do_sample=False,
+        )
+        # Drop prompt
+        gen_only = outputs[:, prompt_ids.shape[1]:]
+        # Trim at 4th <eoa>
+        eoa_token_id = GENERATION_CONFIG.eos_token_id
+        eoa_pos = (gen_only[0] == eoa_token_id).nonzero(as_tuple=False).flatten()
+        if eoa_pos.numel() < 4:
+            print(f"[WARN] Rank {rank} idx {token_list[original_idx]}: Less than 4 <eoa> found, skip.")
+            continue
+        cut_idx = eoa_pos[3].item()
+        gen_only = gen_only[:, :cut_idx + 1]
+
+        # Convert to action/dyn ids
+        processed_outputs = torch.tensor(last_token_id, device=gen_only.device) - gen_only
+
+        # Extract 4 action segments between <boa> and <eoa>
+        gen_seq = gen_only[0]
+        proc_seq = processed_outputs[0]
+        boa_positions = (gen_seq == boa_token_id).nonzero(as_tuple=False).flatten()
+        eoa_positions = (gen_seq == eoa_token_id).nonzero(as_tuple=False).flatten()
+        if boa_positions.numel() < 4 or eoa_positions.numel() < 4:
+            print(f"[WARN] Rank {rank} idx {token_list[original_idx]}: Need >=4 <boa>/<eoa> pairs, skip.")
+            continue
+
+        decoded_actions = []
+        malformed = False
+        for k in range(4):
+            bpos = boa_positions[k].item()
+            epos = eoa_positions[k].item()
+            if epos <= bpos:
+                malformed = True
+                break
+            action_ids = proc_seq[bpos + 1: epos].tolist()
+            action_dec = action_tokenizer.decode([action_ids], time_horizon=2, action_dim=3)[0]
+            decoded_actions.append(torch.tensor(action_dec, device=device, dtype=torch.float))
+
+        if malformed:
+            print(f"[WARN] Rank {rank} idx {token_list[original_idx]}: Malformed segment (<eoa> before <boa>), skip.")
+            continue
+
+        action = torch.cat(decoded_actions, dim=0)  # [8,3]
+        action_denorm = 0.5 * (action + 1) * (action_high - action_low) + action_low
+
+        token_name = token_list[original_idx]
+        output_dict = {"action": action_denorm.cpu().numpy().tolist()}
+
+        if DEBUG:
+            gt_action = batch["action"].squeeze(0)
+            gt_action_denorm = (
+                0.5 * (gt_action + 1) * (action_high - action_low) + action_low
+            )
+            output_dict["action_gt_denorm"] = gt_action_denorm.cpu().numpy().tolist()
+
+        output_path = os.path.join(CONFIG["output_dir"], f"{token_name}.json")
+        with open(output_path, "w") as f:
+            json.dump(output_dict, f, indent=4)
+
+        pbar.set_postfix_str(f"Saved {token_name}.json")
+
+    pbar.close()
+
+    dist.barrier()
+    if rank == 0:
+        print("All processes done.")
+
+
+if __name__ == "__main__":
+    main()

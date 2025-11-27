@@ -21,7 +21,8 @@ sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig
 from transformers import AutoModel, Trainer
 
-from datasets import Emu3DrivingDataset, Emu3Driving_Navsim_2VA_Dataset, Emu3DrivingNuplan6VDynADataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset
+from datasets import (Emu3DrivingDataset, Emu3Driving_Navsim_2VA_Dataset, Emu3DrivingNuplan6VDynADataset,
+                      Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset, Emu3Driving_Navsim_2VDynA_interleave_Dataset)
 from torch.utils.data import WeightedRandomSampler, DataLoader
 
 
@@ -113,6 +114,10 @@ def get_dataset_split(data_args, tokenizer):
         return split["train"], split["test"]
     elif data_args.data_type == "navsim_2dyna":
         full_dataset = Emu3Driving_Navsim_2VDynA_Dataset(data_args, tokenizer=tokenizer)
+        split = full_dataset.train_test_split(test_size=0.01, seed=42)
+        return split["train"], split["test"]
+    elif data_args.data_type == "navsim_2dyna_interleave":
+        full_dataset = Emu3Driving_Navsim_2VDynA_interleave_Dataset(data_args, tokenizer=tokenizer)
         split = full_dataset.train_test_split(test_size=0.01, seed=42)
         return split["train"], split["test"]
     else:
