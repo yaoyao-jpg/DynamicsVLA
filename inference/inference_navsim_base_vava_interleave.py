@@ -100,7 +100,6 @@ def main():
     GENERATION_CONFIG = GenerationConfig(
         pad_token_id=model.config.pad_token_id,
         bos_token_id=model.config.bos_token_id,
-        eos_token_id=151845,  # <eoa> token
         do_sample=False,
     )
 
@@ -173,18 +172,9 @@ def main():
         ids_1d = input_ids[0]
         mask_1d = attention_mask[0]
 
-        # Find boa positions and cut at the second boa (inclusive)
-        boa_positions = (ids_1d == boa_token_id).nonzero(as_tuple=False).flatten()
-        if boa_positions.numel() != 2:
-            raise ValueError
-
-        bod_positions = (ids_1d == bod_token_id).nonzero(as_tuple=False).flatten()
-        if bod_positions.numel() != 2:
-            raise ValueError
-        cut_idx = bod_positions[1].item()
-
-        prompt_ids = ids_1d[: cut_idx + 1].unsqueeze(0)
-        prompt_mask = mask_1d[: cut_idx + 1].unsqueeze(0)
+        # Use full sequence as prompt
+        prompt_ids = ids_1d.unsqueeze(0)
+        prompt_mask = mask_1d.unsqueeze(0)
 
         outputs = model.generate(
             prompt_ids,
@@ -197,13 +187,14 @@ def main():
         # Drop prompt
         gen_only = outputs[:, prompt_ids.shape[1]:]
         # Trim at 4th <eoa>
-        eoa_token_id = GENERATION_CONFIG.eos_token_id
         eoa_pos = (gen_only[0] == eoa_token_id).nonzero(as_tuple=False).flatten()
         if eoa_pos.numel() < 4:
             print(f"[WARN] Rank {rank} idx {token_list[original_idx]}: Less than 4 <eoa> found, skip.")
             continue
         cut_idx = eoa_pos[3].item()
-        gen_only = gen_only[:, :cut_idx + 1]
+        gen_only = gen_only[:, :cut_idx + 1] # [1, L]
+        # Add <boa> at the beginning
+        gen_only = torch.cat([torch.tensor([boa_token_id], device=gen_only.device).unsqueeze(0), gen_only], dim=1) # [1, L+1]
 
         # Convert to action/dyn ids
         processed_outputs = torch.tensor(last_token_id, device=gen_only.device) - gen_only
@@ -213,6 +204,7 @@ def main():
         proc_seq = processed_outputs[0]
         boa_positions = (gen_seq == boa_token_id).nonzero(as_tuple=False).flatten()
         eoa_positions = (gen_seq == eoa_token_id).nonzero(as_tuple=False).flatten()
+        # import pdb; pdb.set_trace()
         if boa_positions.numel() < 4 or eoa_positions.numel() < 4:
             print(f"[WARN] Rank {rank} idx {token_list[original_idx]}: Need >=4 <boa>/<eoa> pairs, skip.")
             continue

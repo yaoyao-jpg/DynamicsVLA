@@ -2097,6 +2097,10 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         pre_dyn_lat = scene["pre_dyn_lat"]
         dyn_lat = scene["dyn_lat"]
 
+        # 取前16个动态码
+        pre_dyn_lat = pre_dyn_lat[:16]
+        dyn_lat = dyn_lat[:16]
+
         # 图像与动作采样
         image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, action_prompt=action, action_len=8)
         pre_image_tokens, pre_action_tokens = self.frames_to_tensor(pre_image_tokens_path, action_prompt=pre_action, action_len=2)
@@ -2155,8 +2159,7 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         pre_previous_action_mask = torch.ones_like(pre_previous_action_sample, dtype=torch.long)
         pre_previous_action_label = torch.full_like(pre_previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
 
-        for key, value in zip(["input_ids", "attention_mask", "labels"],
-                              [previous_action_sample, previous_action_mask, previous_action_label]):
+        for key, value in zip(["input_ids", "attention_mask", "labels"], [previous_action_sample, previous_action_mask, previous_action_label]):
             sample[key] = torch.cat([sample[key], value], dim=-1)
 
         for key, value in zip(["input_ids", "attention_mask", "labels"],
@@ -2184,11 +2187,11 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         pre_dyn_ids = map_dyn(pre_dyn_lat)
         dyn_ids = map_dyn(dyn_lat)
 
-        # 段 1：pre_1s Image + Pre_Action + <bod> pre_dyn <eod> + <boa> pre_action <eoa>（不计 loss）
+        # 段 1：pre_1s Image + Pre_Action + <bod> pre_dyn <eod> + <boa> pre_action <eoa>
         pre_sample = self.append_dynamic_to_sample_with_labels(pre_sample, pre_dyn_ids, add_dynamic_label=True)
         pre_sample = self.append_action_to_sample_with_labels(pre_sample, pre_action_ids, add_action_label=True)
 
-        # 段 2：当前 Image + Pre_Action + <bod> dyn <eod> + <boa> action <eoa>（仅此段 action 监督）
+        # 段 2：当前 Image + Pre_Action + <bod> dyn <eod> + <boa> action <eoa>
         sample = self.append_dynamic_to_sample_with_labels(sample, dyn_ids, add_dynamic_label=True)
         sample = self.append_action_to_sample_with_labels(sample, action_ids, add_action_label=True)
 

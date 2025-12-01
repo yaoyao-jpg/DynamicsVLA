@@ -976,7 +976,7 @@ def _prepare_4d_tailored_attention_mask_for_sdpa(attention_mask: Optional[torch.
     device = inputs_embeds.device
 
     # Base mask: causal
-    # 0 for allowed, -inf for masked
+    # 0 for allowed, -inf/2 for masked
     mask = torch.full((bsz, 1, seq_len, seq_len), fill_value=torch.finfo(inputs_embeds.dtype).min/2, device=device, dtype=inputs_embeds.dtype)
     # Allow causal positions j <= i
     arange = torch.arange(seq_len, device=device)
@@ -1155,8 +1155,7 @@ class Emu3Model(Emu3PreTrainedModel):
 
         if self.gradient_checkpointing and self.training:
             if use_cache:
-                logger.warning_once(
-                    "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`...")
+                logger.warning_once("`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`...")
                 use_cache = False
 
         past_key_values_length = 0
@@ -1868,6 +1867,8 @@ class Emu3Base(Emu3PreTrainedModel):
         )
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
+        bod_id = 151842; eod_id = 151843; boa_id = 151844; eoa_id = 151845
+
         # Decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -1901,16 +1902,20 @@ class Emu3Base(Emu3PreTrainedModel):
                     active_hidden = shift_hidden_states[active_positions] # (N_active, hidden_size)
                     active_labels = shift_labels[active_positions] # (N_active,)
 
-                    loss_fct = CrossEntropyLoss()
+                    weights = torch.ones(self.config.vocab_size)
+                    act_id_end = 151642
+                    act_id_start = 151642 - 2048 + 1
+                    action_token_range = range(act_id_start, act_id_end + 1)
+                    weights[action_token_range] = 0.5
+                    loss_fct = CrossEntropyLoss(weight=weights.to(hidden_states.device))
+
+                    # loss_fct = CrossEntropyLoss()
 
                     # 只对 active_hidden 过 lm_head
                     logits_for_loss = self.lm_head(active_hidden)
                     logits_for_loss = logits_for_loss.float()
 
-                    loss = loss_fct(
-                        logits_for_loss.view(-1, self.config.vocab_size),
-                        active_labels.view(-1).to(logits_for_loss.device),
-                    )
+                    loss = loss_fct(logits_for_loss.view(-1, self.config.vocab_size), active_labels.view(-1).to(logits_for_loss.device),)
                 else:
                     loss = torch.tensor(0.0, device=hidden_states.device)
 

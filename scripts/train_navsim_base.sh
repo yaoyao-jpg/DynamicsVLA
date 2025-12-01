@@ -28,7 +28,7 @@ fi
 DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_lat_4s.pkl"
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 
-EXP_NAME=train_navsim_base_2dyna_wo_gt_dyn_4s_dyn
+EXP_NAME=train_navsim_base_2dyna_wo_gt_dyn_2s_dyn
 DATA_TYPE=navsim_2dyna
 
 export PYTHONPATH=$(pwd)
@@ -88,18 +88,18 @@ torchrun \
     --report_to tensorboard \
 
 
-# inference
- torchrun --nproc_per_node=${NGPUS} inference/inference_navsim_base_vava.py \
-      --emu_hub logs/${EXP_NAME} \
-      --output_dir logs/${EXP_NAME}/json_output \
-      --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_lat_4s.pkl \
-      --data_type ${DATA_TYPE} \
+ # inference
+  torchrun --nproc_per_node=${NGPUS} inference/inference_navsim_base_vava.py \
+       --emu_hub logs/${EXP_NAME} \
+       --output_dir logs/${EXP_NAME}/json_output \
+       --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_lat_4s.pkl \
+       --data_type ${DATA_TYPE} \
 
 
-# NAVSIM metric
-${PYTHON_NAVSIM_PATH} inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
-  train_test_split=navtest \
-  agent=emu_vla_agent \
-  agent.experiment_path=${CODE_PATH}/logs/${EXP_NAME}/json_output \
-  experiment_name=${EXP_NAME} \
-  metric_cache_path=$CACHE_PATH
+ # NAVSIM metric
+ ${PYTHON_NAVSIM_PATH} inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
+   train_test_split=navtest \
+   agent=emu_vla_agent \
+   agent.experiment_path=${CODE_PATH}/logs/${EXP_NAME}/json_output \
+   experiment_name=${EXP_NAME} \
+   metric_cache_path=$CACHE_PATH
