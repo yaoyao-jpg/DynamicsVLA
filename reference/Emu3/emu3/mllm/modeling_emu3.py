@@ -759,7 +759,7 @@ class Emu3SdpaAttention(Emu3Attention):
             key_states,
             value_states,
             attn_mask=attention_mask,
-            dropout_p=0.0,
+            dropout_p=self.attention_dropout if self.training else 0.0,
             # The q_len > 1 is necessary to match with AttentionMaskConverter.to_causal_4d that does not create a causal mask in case q_len == 1.
             is_causal=self.is_causal and attention_mask is None and q_len > 1,
         )
@@ -957,11 +957,13 @@ class Emu3PreTrainedModel(PreTrainedModel):
                 module.weight.data[module.padding_idx].zero_()
 
 
-def _prepare_4d_tailored_attention_mask_for_sdpa(attention_mask: Optional[torch.Tensor],
-                                                 input_shape: Tuple[int, int],
-                                                 inputs_embeds: torch.Tensor,
-                                                 past_key_values_length: int,
-                                                 dynamic_window: Optional[torch.Tensor]) -> torch.Tensor:
+def _prepare_4d_tailored_attention_mask_for_sdpa(
+    attention_mask: Optional[torch.Tensor],
+    input_shape: Tuple[int, int],
+    inputs_embeds: torch.Tensor,
+    past_key_values_length: int,
+    dynamic_window: torch.Tensor,  # 现在假定一定非 None
+) -> torch.Tensor:
     """
     Build a 4D attention mask like SDPA causal, but allow full bidirectional attention inside a
     specified dynamic window (exclusive of its boundaries). The window is given as [start, end)
@@ -974,10 +976,13 @@ def _prepare_4d_tailored_attention_mask_for_sdpa(attention_mask: Optional[torch.
     """
     bsz, seq_len = input_shape
     device = inputs_embeds.device
+    dtype = inputs_embeds.dtype
 
     # Base mask: causal
     # 0 for allowed, -inf/2 for masked
-    mask = torch.full((bsz, 1, seq_len, seq_len), fill_value=torch.finfo(inputs_embeds.dtype).min/2, device=device, dtype=inputs_embeds.dtype)
+    neg_inf = torch.finfo(dtype).min / 2
+    mask = torch.full((bsz, 1, seq_len, seq_len),fill_value=neg_inf,device=device,dtype=dtype,)
+
     # Allow causal positions j <= i
     arange = torch.arange(seq_len, device=device)
     causal = arange.view(1, 1, seq_len, 1) >= arange.view(1, 1, 1, seq_len)
@@ -987,32 +992,169 @@ def _prepare_4d_tailored_attention_mask_for_sdpa(attention_mask: Optional[torch.
     if attention_mask is not None:
         # attention_mask: [B, S] with 1 for valid
         key_valid = attention_mask.view(bsz, 1, 1, seq_len).to(torch.bool)
-        mask = torch.where(key_valid, mask, torch.finfo(mask.dtype).min / 2)
+        mask = torch.where(key_valid, mask, neg_inf)
 
-    # Tailor inside dynamic window
-    if dynamic_window is not None:
-        # dynamic_window: [B, 2] = [bod_index, eod_index) with interior = (bod_index, eod_index)
-        if dynamic_window.dim() == 1:
-            dynamic_window = dynamic_window.view(1, 2).expand(bsz, -1)
+    # ---- Tailor inside dynamic window: per-batch [start, end) ----
+    # dynamic_window: [B, 2] = [bod_index, eod_index) with interior = (bod_index, eod_index)
+    dynamic_window = dynamic_window.to(device=device)
+    assert dynamic_window.shape[0] == bsz and dynamic_window.shape[1] == 2, f"dynamic_window must be of shape (bsz, 2), got {dynamic_window.shape}"
 
-        starts = dynamic_window[:, 0].to(torch.long)
-        ends = dynamic_window[:, 1].to(torch.long)
+    starts = dynamic_window[:, 0].to(torch.long)
+    ends = dynamic_window[:, 1].to(torch.long)
 
-        # Assert all batches share the same window
-        assert torch.all(starts == starts[0]) and torch.all(ends == ends[0]), "All items in batch must share the same <bod>/<eod> window"
+    # 基本边界检查：每个 batch 的窗口都要合法
+    valid_bounds = ((starts >= 0) &(starts < seq_len) &(ends > 0) &(ends <= seq_len) &(starts < ends))
+    if not torch.all(valid_bounds):
+        raise ValueError(f"Invalid dynamic window bounds for some batch items: starts={starts}, ends={ends}, seq_len={seq_len}")
 
-        start = int(starts[0].item())
-        end = int(ends[0].item())  # exclusive
-        assert 0 <= start < end <= seq_len, "Invalid dynamic window bounds"
+    # interior = (start, end) -> indices [start+1, end-1] （slice 用 [start+1:end]）
+    interior_starts = starts + 1  # [B]
+    interior_ends = ends         # exclusive [B]
 
-        interior_start = start + 1
-        interior_end = end - 1
-        if interior_start <= interior_end:
-            # Allow both directions within interior window across the whole batch
-            mask[:, 0, interior_start:end, interior_start:end] = 0.0
+    # 构造一个 [B, S] 的位置网格
+    positions = torch.arange(seq_len, device=device).view(1, seq_len)  # [1, S]
+
+    # 对每个 batch，标出 query/key 在自己 interior 窗口内的位置
+    row_interior = (positions >= interior_starts.view(bsz, 1)) & (positions < interior_ends.view(bsz, 1))  # [B, S]
+    col_interior = (positions >= interior_starts.view(bsz, 1)) & (positions < interior_ends.view(bsz, 1))  # [B, S]
+
+    # [B, S, S]：True 表示 (i, j) 同时在该 batch 的 interior 中
+    bidirectional_block = row_interior.unsqueeze(2) & col_interior.unsqueeze(1)
+
+    # 把这些位置的 mask 设为 0，允许双向（覆盖掉原来的因果约束）
+    # mask: [B, 1, S, S], bidirectional_block: [B, S, S] -> [B, 1, S, S] 进行广播
+    mask = torch.where(
+        bidirectional_block.unsqueeze(1),
+        torch.zeros_like(mask),
+        mask,
+    )
 
     # SDPA expects additive bias with the same dtype as queries
-    return mask.to(dtype=inputs_embeds.dtype)
+    return mask.to(dtype=dtype)
+
+
+
+def _prepare_4d_action_to_dynamic_attention_mask_for_sdpa(
+    attention_mask: Optional[torch.Tensor],
+    input_shape: Tuple[int, int],
+    inputs_embeds: torch.Tensor,
+    past_key_values_length: int,
+    dynamic_window: Optional[torch.Tensor],
+    action_window: Optional[torch.Tensor],
+    is_train: bool = True,
+) -> torch.Tensor:
+    """
+    Build a causal SDPA mask and optionally drop attention from action tokens (<boa>..<eoa>)
+    to dynamic tokens (<bod>..<eod>).
+
+    Windows are specified per batch item as [start, end) indices (start inclusive, end exclusive),
+    in token index space:
+        - action_window[b] = [boa_index, eoa_index + 1]  (query positions, i.e. target positions)
+        - dynamic_window[b] = [bod_index, eod_index + 1] (key/value positions, i.e. source positions)
+
+    Semantics (per batch sample, during training, no cache):
+        - 50% 概率：把该样本所有 action->dynamic attention 全部 mask 掉。
+        - 否则：在 dynamic window 内，对每个 dynamic token 以 50% 概率 mask 掉
+          来自所有 action tokens（并作用于所有 attention heads）。
+        - dynamic tokens 之间仍然是普通的因果 attention，不做双向放宽。
+
+    Args:
+        attention_mask: [batch_size, seq_len] or None
+        input_shape: (batch_size, seq_len)
+        inputs_embeds: [batch_size, seq_len, hidden_dim]
+        past_key_values_length: cached sequence length (>0 表示增量生成)
+        dynamic_window: [batch_size, 2]，每行为 [dyn_start, dyn_end_exclusive]（source 维度）
+        action_window:  [batch_size, 2]，每行为 [act_start, act_end_exclusive]（target 维度）
+        is_train: 是否训练模式（只在训练且没有 cache 时做随机 mask）
+
+    Returns:
+        mask: [batch_size, num_heads, target_len, source_len] 的 attention mask（加上了 action->dynamic 的随机屏蔽）
+    """
+    # 先构造标准的 4D causal mask
+    base_mask = _prepare_4d_causal_attention_mask_for_sdpa(
+        attention_mask, input_shape, inputs_embeds, past_key_values_length
+    ) # [batch_size, num_heads, target_len, source_len]
+
+    # 推理模式 / 没有窗口信息时，直接返回普通因果 mask
+    if (not is_train) or dynamic_window is None or action_window is None:
+        return base_mask
+
+    # 有 cache（增量生成）时不做随机屏蔽，因为窗口是基于完整序列的
+    if past_key_values_length > 0:
+        return base_mask
+
+    batch_size, seq_len = input_shape
+    device = inputs_embeds.device
+
+    # mask: [batch_size, num_heads, target_len, source_len]
+    mask = base_mask.clone()
+    batch_size_mask, num_heads, target_len, source_len = mask.shape
+    assert batch_size_mask == batch_size, (
+        f"batch size mismatch: input_shape[0]={batch_size}, "
+        f"mask.shape[0]={batch_size_mask}"
+    )
+
+    # 3. 明确要求 window 形状为 [batch_size, 2]
+    assert dynamic_window.dim() == 2 and dynamic_window.size(0) == batch_size and dynamic_window.size(1) == 2, (
+        f"dynamic_window must be [batch_size, 2], got {tuple(dynamic_window.shape)}"
+    )
+    assert action_window.dim() == 2 and action_window.size(0) == batch_size and action_window.size(1) == 2, (
+        f"action_window must be [batch_size, 2], got {tuple(action_window.shape)}"
+    )
+
+    # 转到正确 dtype / device
+    dynamic_window = dynamic_window.to(device=device, dtype=torch.long) # [batch_size, 2] (source indices)
+    action_window = action_window.to(device=device, dtype=torch.long) # [batch_size, 2] (target indices)
+
+    # 拆成各自的起止位置向量：[batch_size]
+    dyn_starts = dynamic_window[:, 0]  # [batch_size]
+    dyn_ends = dynamic_window[:, 1]    # [batch_size]
+    act_starts = action_window[:, 0]   # [batch_size]
+    act_ends = action_window[:, 1]     # [batch_size]
+
+    # 断言 dynamic window 在 [0, source_len) 内且非空
+    assert (dyn_starts >= 0).all() and (dyn_starts < dyn_ends).all() and (dyn_ends <= source_len).all(), (
+        f"dynamic_window must satisfy 0 <= start < end <= source_len "
+        f"for all batches; got starts={dyn_starts}, ends={dyn_ends}, source_len={source_len}"
+    )
+
+    # 断言 action window 在 [0, target_len) 内且非空
+    assert (act_starts >= 0).all() and (act_starts < act_ends).all() and (act_ends <= target_len).all(), (
+        f"action_window must satisfy 0 <= start < end <= target_len "
+        f"for all batches; got starts={act_starts}, ends={act_ends}, target_len={target_len}"
+    )
+
+    # 2. 复用已有 mask 中的最小值作为“负无穷”
+    neg_fill = mask.min()
+
+    for batch_idx in range(batch_size):
+        dyn_start_idx = dyn_starts[batch_idx].item()
+        dyn_end_idx = dyn_ends[batch_idx].item()
+        act_start_idx = act_starts[batch_idx].item()
+        act_end_idx = act_ends[batch_idx].item()
+
+        # attn_block: [num_heads, act_window_len, dyn_window_len]
+        attn_block = mask[batch_idx, :, act_start_idx:act_end_idx, dyn_start_idx:dyn_end_idx]
+
+        # 1. 所有 heads 都参与屏蔽（对同一 token 列使用相同的屏蔽模式）
+        if torch.rand((), device=device) < 0.5:
+            # 50% 概率：整个 action->dynamic 区块全部 mask 掉
+            attn_block.fill_(neg_fill)
+        else:
+            # 否则：对 dynamic window 内的 token 列，以 50% 概率独立 mask 掉
+            dyn_window_len = dyn_end_idx - dyn_start_idx  # dynamic token 数
+            # dyn_drop_mask: [dyn_window_len]，True 表示“该 dynamic token 对所有 action queries 都被屏蔽”
+            dyn_drop_mask = torch.rand(dyn_window_len, device=device) < 0.5
+
+            # 至少有一个列要被屏蔽时才实际写入（全 False 就等于不做任何事）
+            if dyn_drop_mask.any():
+                # 广播到 attn_block 的最后一维（source 维度）
+                # attn_block: [num_heads, act_window_len, dyn_window_len]
+                # dyn_drop_mask: [dyn_window_len]
+                attn_block.masked_fill_(dyn_drop_mask, neg_fill)
+
+    return mask
+
 
 
 EMU3_INPUTS_DOCSTRING = r"""
@@ -1134,6 +1276,7 @@ class Emu3Model(Emu3PreTrainedModel):
             output_hidden_states: Optional[bool] = None,
             return_dict: Optional[bool] = None,
             dynamic_window: Optional[torch.Tensor] = None,
+            action_window: Optional[torch.Tensor] = None,
     ) -> Union[Tuple, BaseModelOutputWithPast]:
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
@@ -1181,7 +1324,16 @@ class Emu3Model(Emu3PreTrainedModel):
         elif self._use_sdpa and not output_attentions:
             # output_attentions=True can not be supported when using SDPA, and we fall back on
             # the manual implementation that requires a 4D causal mask in all cases.
-            if dynamic_window is not None:
+            if dynamic_window is not None and action_window is not None:
+                # attention_mask = _prepare_4d_action_to_dynamic_attention_mask_for_sdpa(
+                #     attention_mask,
+                #     (batch_size, seq_length),
+                #     inputs_embeds,
+                #     past_key_values_length,
+                #     dynamic_window,
+                #     action_window,
+                #     is_train=self.training,
+                # )
                 attention_mask = _prepare_4d_tailored_attention_mask_for_sdpa(
                     attention_mask,
                     (batch_size, seq_length),
@@ -1868,8 +2020,44 @@ class Emu3Base(Emu3PreTrainedModel):
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
         bod_id = 151842; eod_id = 151843; boa_id = 151844; eoa_id = 151845
+        dynamic_window, action_window = None, None
+
+        # # 只在没有 cache 且有 input_ids 的情况下，从 input_ids 里抽 window
+        # if past_key_values is None and input_ids is not None:
+        #     batch_size, seq_len = input_ids.shape
+        #     device = input_ids.device
+        #
+        #     # 先全初始化为 0 长度窗口，[0, 0) 表示“本 sample 不用特殊 mask”
+        #     dynamic_window = torch.zeros(batch_size, 2, dtype=torch.long, device=device)
+        #     action_window = torch.zeros(batch_size, 2, dtype=torch.long, device=device)
+        #
+        #     for b in range(batch_size):
+        #         row = input_ids[b]  # [seq_len]
+        #
+        #         bod_pos = (row == bod_id).nonzero(as_tuple=False).view(-1)  # [num_bod]
+        #         eod_pos = (row == eod_id).nonzero(as_tuple=False).view(-1)  # [num_eod]
+        #         boa_pos = (row == boa_id).nonzero(as_tuple=False).view(-1)  # [num_boa]
+        #         eoa_pos = (row == eoa_id).nonzero(as_tuple=False).view(-1)  # [num_eoa]
+        #         assert bod_pos.numel() == 2 and eod_pos.numel() == 2 and boa_pos.numel() == 2 and eoa_pos.numel() == 2
+        #
+        #         # -------- dynamic_window: 取第二个 <bod>/<eod> 段 --------
+        #         bod_pos = torch.sort(bod_pos[:2]).values   # 确保升序，取前两个
+        #         eod_pos = torch.sort(eod_pos[:2]).values
+        #         bod2 = int(bod_pos[1].item())  # 第二个 <bod> 位置
+        #         eod2 = int(eod_pos[1].item())  # 第二个 <eod> 位置
+        #         dynamic_window[b, 0] = bod2
+        #         dynamic_window[b, 1] = eod2 + 1
+        #
+        #         # -------- action_window: 取第二个 <boa>/<eoa> 段 --------
+        #         boa_pos = torch.sort(boa_pos[:2]).values
+        #         eoa_pos = torch.sort(eoa_pos[:2]).values
+        #         boa2 = int(boa_pos[1].item())  # 第二个 <boa>
+        #         eoa2 = int(eoa_pos[1].item())  # 第二个 <eoa>
+        #         action_window[b, 0] = boa2
+        #         action_window[b, 1] = eoa2 + 1
 
         # Decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
+
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -1880,6 +2068,8 @@ class Emu3Base(Emu3PreTrainedModel):
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
+            # dynamic_window = dynamic_window,
+            # action_window = action_window,
         )
 
         hidden_states = outputs[0]
@@ -1901,15 +2091,7 @@ class Emu3Base(Emu3PreTrainedModel):
                     # 选出需要参与 loss 的 hidden 和 label
                     active_hidden = shift_hidden_states[active_positions] # (N_active, hidden_size)
                     active_labels = shift_labels[active_positions] # (N_active,)
-
-                    weights = torch.ones(self.config.vocab_size)
-                    act_id_end = 151642
-                    act_id_start = 151642 - 2048 + 1
-                    action_token_range = range(act_id_start, act_id_end + 1)
-                    weights[action_token_range] = 0.5
-                    loss_fct = CrossEntropyLoss(weight=weights.to(hidden_states.device))
-
-                    # loss_fct = CrossEntropyLoss()
+                    loss_fct = CrossEntropyLoss()
 
                     # 只对 active_hidden 过 lm_head
                     logits_for_loss = self.lm_head(active_hidden)
@@ -2072,8 +2254,12 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
         self.fut_proj = nn.Linear(config.hidden_size, self.fut_hidden_size)
 
         # Aux loss switches
-        self.use_bev_loss = True
+        self.use_bev_loss = False
         self.use_img_loss = False
+        self.use_lat_loss = True
+
+        # 三个aux只能存在一个，并且必须存在一个
+        assert (self.use_bev_loss + self.use_img_loss + self.use_lat_loss) == 1, "Only one aux loss can be used"
 
         # Future-image auxiliary head (VQ code prediction)
         if self.use_img_loss:
@@ -2124,6 +2310,10 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             # Classification head: mid_channels -> num_classes
             self.bev_cls = nn.Conv2d(bev_mid_channels, self.bev_num_classes, kernel_size=1)
 
+        if self.use_lat_loss:
+            self.aux_lat_loss_weight = 1.0
+            self.lat_head = nn.Linear(config.hidden_size, 128, bias=False)
+
         self.post_init()
 
     @add_start_docstrings_to_model_forward(EMU3_INPUTS_DOCSTRING)
@@ -2138,6 +2328,7 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             labels: Optional[torch.LongTensor] = None,
             fut_image: Optional[torch.LongTensor] = None,
             bev_image: Optional[torch.LongTensor] = None,
+            fut_lat: Optional[torch.LongTensor] = None,
             action: Optional[torch.Tensor] = None,
             pre_action: Optional[torch.Tensor] = None,
             cmd: Optional[torch.Tensor] = None,
@@ -2163,6 +2354,44 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
         )
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
+        bod_id = 151842; eod_id = 151843; boa_id = 151844; eoa_id = 151845
+        dynamic_window, action_window = None, None
+
+        # 只在没有 cache 且有 input_ids 的情况下，从 input_ids 里抽 window
+        if past_key_values is None and input_ids is not None:
+            batch_size, seq_len = input_ids.shape
+            device = input_ids.device
+
+            dynamic_window = torch.zeros(batch_size, 2, dtype=torch.long, device=device)
+            action_window = torch.zeros(batch_size, 2, dtype=torch.long, device=device)
+
+            for b in range(batch_size):
+                row = input_ids[b]  # [seq_len]
+
+                bod_pos = (row == bod_id).nonzero(as_tuple=False).view(-1)  # [num_bod]
+                eod_pos = (row == eod_id).nonzero(as_tuple=False).view(-1)  # [num_eod]
+                boa_pos = (row == boa_id).nonzero(as_tuple=False).view(-1)  # [num_boa]
+                eoa_pos = (row == eoa_id).nonzero(as_tuple=False).view(-1)  # [num_eoa]
+                assert bod_pos.numel() == 1 and eod_pos.numel() == 1 and boa_pos.numel() == 2 and eoa_pos.numel() == 2
+
+                # -------- dynamic_window: 取第一个 <bod>/<eod> 段 --------
+                bod_pos = torch.sort(bod_pos[:1]).values   # 确保升序，取前一个
+                eod_pos = torch.sort(eod_pos[:1]).values
+                bod2 = int(bod_pos[0].item())  # 第一个 <bod> 位置
+                eod2 = int(eod_pos[0].item())  # 第一个 <eod> 位置
+                dynamic_window[b, 0] = bod2
+                dynamic_window[b, 1] = eod2 + 1
+
+                # -------- action_window: 取第二个 <boa>/<eoa> 段 --------
+                boa_pos = torch.sort(boa_pos[:2]).values
+                eoa_pos = torch.sort(eoa_pos[:2]).values
+                boa2 = int(boa_pos[1].item())  # 第二个 <boa>
+                eoa2 = int(eoa_pos[1].item())  # 第二个 <eoa>
+                action_window[b, 0] = boa2
+                action_window[b, 1] = eoa2 + 1
+
+        assert self.model._use_sdpa, "SDPA is not enabled in the base model"
+
         # Decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -2174,6 +2403,8 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
+            dynamic_window = dynamic_window,
+            action_window = action_window,
         )
 
         hidden_states = outputs[0]
@@ -2239,7 +2470,7 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             logits = self.lm_head(hidden_states).float()
 
         # Aux loss (uses <fut> backbone features)
-        if (self.use_img_loss or self.use_bev_loss) and self.training:
+        if (self.use_img_loss or self.use_bev_loss or self.use_lat_loss) and self.training:
             bsz, seq_len = input_ids.shape
             fut_mask = input_ids.eq(self.fut_token_id)  # [B, S]
             assert fut_mask.any(), "No <fut> tokens found in input_ids"
@@ -2334,6 +2565,21 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
                     loss = self.aux_bev_loss_weight * bev_loss
                 else:
                     loss = loss + self.aux_bev_loss_weight * bev_loss
+
+            elif self.use_lat_loss:
+                assert fut_lat is not None, "fut_lat must be provided when use_lat_loss is True"
+                # 直接使用交叉熵loss
+                logits_for_loss = self.lat_head(fut_hidden).float()  # [B, n, 128]
+                loss_fct_lat = CrossEntropyLoss()
+                lat_loss = loss_fct_lat(
+                    logits_for_loss.view(-1, 128),
+                    fut_lat.view(-1).to(logits_for_loss.device),
+                )
+
+                if loss is None:
+                    loss = self.aux_lat_loss_weight * lat_loss
+                else:
+                    loss = loss + self.aux_lat_loss_weight * lat_loss
 
         # 后面返回的部分稍微兼容一下 logits = None 的情况
         if not return_dict:

@@ -8,10 +8,10 @@ from torch.utils.data.distributed import DistributedSampler
 from transformers import GenerationConfig, AutoProcessor, LogitsProcessor
 
 
-project_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
-data_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
-# project_root = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei"
-# data_root = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei"
+# project_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
+# data_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
+project_root = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei"
+data_root = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei"
 
 
 train_dir = os.path.join(project_root, "train")
@@ -25,7 +25,7 @@ if emu3_path not in sys.path:
 
 from emu3.mllm import Emu3Base, Emu3Tokenizer, Emu3BaseQuery
 from train_base import DataArguments
-from datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset
+from datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Query_Dataset
 
 
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):
@@ -134,6 +134,8 @@ def main():
 
     if data_args.data_type == "navsim_vava_query":
         dataset = Emu3Driving_Navsim_2VA_Query_Dataset(data_args, tokenizer=tokenizer)
+    elif data_args.data_type == "navsim_vava_query_dyna":
+        dataset = Emu3Driving_Navsim_2VDynA_Query_Dataset(data_args, tokenizer=tokenizer)
     else:
         raise NotImplementedError
 

@@ -87,10 +87,17 @@ class TrainingArguments(tf.TrainingArguments):
     eval_accumulation_steps: Optional[int] = field(default=1)
 
 
-def load_model(model_args, model_config, training_args):
+def load_model(data_args, model_args, model_config, training_args):
     """
     Load model based on whether to train from scratch or fine-tune from a pre-trained model.
     """
+    # if data_args.data_type == "nuplan_6vda":
+    #     return Emu3BasePretain.from_pretrained(
+    #         model_args.model_name_or_path,
+    #         config=model_config,
+    #         attn_implementation="flash_attention_2" if training_args.attn_type == "fa2" else "sdpa",
+    #         torch_dtype=torch.bfloat16,
+    #     )
     return Emu3Base.from_pretrained(
         model_args.model_name_or_path,
         config=model_config,
@@ -156,7 +163,7 @@ def train():
     )
 
     # Initialize model
-    model = load_model(model_args, model_config, training_args)
+    model = load_model(data_args, model_args, model_config, training_args)
 
     # Initialize dataset
     train_dataset, eval_dataset = get_dataset_split(data_args, tokenizer)

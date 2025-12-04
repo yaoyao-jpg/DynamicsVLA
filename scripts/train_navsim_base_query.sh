@@ -3,12 +3,12 @@
 WORLD_SIZE=1
 RANK=0
 MASTER_ADDR=127.0.0.1
-MASTER_PORT=23457
+MASTER_PORT=23458
 
 NGPUS=8
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
-use_l40=True
+use_l40=False
 
 if [ "$use_l40" == "True" ]; then
   CODE_DIR='/sda1/shuyao_shang/VLA_Emu_Huawei'
@@ -25,10 +25,10 @@ else
 fi
 
 
-DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s.pkl"
+DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_lat_4s.pkl"
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 
-EXP_NAME=train_navsim_base_vava_w_query_aux_bev
+EXP_NAME=train_navsim_base_vava_w_query_aux_lat_4s_bi_attn
 DATA_TYPE=navsim_vava_query
 
 export PYTHONPATH=$(pwd)
@@ -92,16 +92,19 @@ torchrun \
  torchrun --nproc_per_node=${NGPUS} inference/inference_navsim_base_query_vava.py \
       --emu_hub logs/${EXP_NAME} \
       --output_dir logs/${EXP_NAME}/json_output \
-      --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s.pkl \
+      --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_lat_4s.pkl \
       --data_type ${DATA_TYPE} \
 
 
 # NAVSIM metric
-export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
-export NUPLAN_MAPS_ROOT="/sda1/shuyao_shang/navsim_workspace/dataset/maps"
-export NAVSIM_EXP_ROOT="/sda1/shuyao_shang/navsim_workspace/exp"
-export NAVSIM_DEVKIT_ROOT="/sda1/shuyao_shang/VLA_Emu_Huawei/inference/navsim/navsim"
-export OPENSCENE_DATA_ROOT="/sda1/shuyao_shang/navsim_workspace/dataset"
+if [ "$use_l40" == "True" ]; then
+  export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
+  export NUPLAN_MAPS_ROOT="/sda1/shuyao_shang/navsim_workspace/dataset/maps"
+  export NAVSIM_EXP_ROOT="/sda1/shuyao_shang/navsim_workspace/exp"
+  export NAVSIM_DEVKIT_ROOT="/sda1/shuyao_shang/VLA_Emu_Huawei/inference/navsim/navsim"
+  export OPENSCENE_DATA_ROOT="/sda1/shuyao_shang/navsim_workspace/dataset"
+fi
+
 
 ${PYTHON_NAVSIM_PATH} inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
   train_test_split=navtest \

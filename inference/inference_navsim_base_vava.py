@@ -128,15 +128,18 @@ def main():
 
     last_token_id = tokenizer.pad_token_id - 1
 
+    dyna_latent_size = 32
+
     if "dyn" in data_args.data_type:
-        allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size - 128  + 1, last_token_id + 1)) + [151845] + [151844] + [151843]
+        allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size - dyna_latent_size  + 1, last_token_id + 1)) + [151845] + [151844] + [151843]
     else:
         allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size + 1, last_token_id + 1)) + [151845]
 
     logits_processor = [ActionIDConstraintLogitsProcessor(allowed_token_ids)]
 
     boa_token_id = tokenizer.encode(tokenizer.boa_token)[0]
-    bod_token_id= tokenizer.encode(tokenizer.bod_token)[0]
+    bod_token_id = tokenizer.encode(tokenizer.bod_token)[0]
+    eod_token_id = tokenizer.encode(tokenizer.eod_token)[0]
 
 
     if data_args.data_type == "navsim" or data_args.data_type == "navsim_vava":
@@ -187,7 +190,7 @@ def main():
 
         if "dyn" in data_args.data_type:
             bod_positions = (ids_1d == bod_token_id).nonzero(as_tuple=False).flatten()
-            if bod_positions.numel() != 2:
+            if bod_positions.numel() != 1:
                 raise ValueError
             cut_idx = bod_positions[1].item()
         else:
@@ -204,6 +207,22 @@ def main():
             attention_mask=prompt_mask,
             do_sample=False,
         )
+
+        dyn_infer_values = None
+        if "dyn" in data_args.data_type:
+            generated_tokens = outputs[:, prompt_ids.shape[1] :]
+            eod_pos = (generated_tokens[0] == eod_token_id).nonzero(as_tuple=False).flatten()
+            boa_pos = (generated_tokens[0] == boa_token_id).nonzero(as_tuple=False).flatten()
+            dyn_end = generated_tokens.size(1)
+            if eod_pos.numel() > 0:
+                dyn_end = eod_pos[0].item()
+            elif boa_pos.numel() > 0:
+                dyn_end = boa_pos[0].item()
+
+            dyn_token_ids = generated_tokens[0, :dyn_end]
+            last_dynamic_token_id = last_token_id - action_tokenizer.vocab_size
+            dyn_infer_values = (last_dynamic_token_id - dyn_token_ids).cpu().tolist()
+
         # Drop the prompt and final eos
         outputs = outputs[:, boa_positions[1].item() + 1 : -1]
 
@@ -222,6 +241,8 @@ def main():
 
         token_name = token_list[original_idx]
         output_dict = {"action": action_denorm.cpu().numpy().tolist()}
+        if dyn_infer_values is not None:
+            output_dict["dynamic_infer"] = dyn_infer_values
 
         if DEBUG:
             gt_action = batch["action"].squeeze(0)
@@ -259,4 +280,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

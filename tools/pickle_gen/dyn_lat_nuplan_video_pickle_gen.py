@@ -118,6 +118,7 @@ def extract_dynamic_indices_video(
     future_q_base = lat_tokenizer.future_encoder_query[:T].unsqueeze(0).expand(B, T, lat_tokenizer.num_latent_tokens, -1)
     pos = lat_tokenizer.future_pos_embedding.view(1, lat_tokenizer.future_T, 1, -1)[: , :T]
     future_q = future_q_base + pos  # [B,T,Q,D]
+
     fut_seq = torch.cat([fut_tokens, future_q], dim=2)  # [B,T,L+Q,D]
     enc_in = torch.cat([cur_seq.unsqueeze(1), fut_seq], dim=1)  # [B,1+T,L+Q,D]
 
