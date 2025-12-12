@@ -1,4 +1,5 @@
-use_l40=True
+use_l40=False
+export HYDRA_FULL_ERROR=1
 
 if [ "$use_l40" == "True" ]; then
   CODE_DIR='/sda1/shuyao_shang/VLA_Emu_Huawei'
@@ -24,4 +25,4 @@ ${PYTHON_NAVSIM_PATH} inference/navsim/navsim/navsim/planning/script/run_pdm_sco
   agent=emu_vla_agent \
   agent.experiment_path=${CODE_PATH}/logs/${EXP_NAME}/json_output \
   metric_cache_path=$CACHE_PATH \
-  +bev_output_dir=/sda1/shuyao_shang/navsim_workspace/dataset/BEV_maps
+  +bev_output_dir=/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/BEV_maps

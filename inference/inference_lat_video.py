@@ -18,7 +18,7 @@ sys.path.append(REPO_ROOT)
 
 from emu3.mllm import Emu3Tokenizer  # noqa: E402
 from emu3.mllm.modeling_emu3 import Emu3LatentActionTokenizer_raw_video_based  # noqa: E402
-from train.datasets import Emu3Driving_LatentActionTokenizer_raw_video_Dataset  # noqa: E402
+from train.driving_datasets import Emu3Driving_LatentActionTokenizer_raw_video_Dataset  # noqa: E402
 from types import SimpleNamespace
 from torch.utils.data import DataLoader
 

@@ -16,7 +16,7 @@ parent_dir = os.path.dirname(current_dir)
 sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 
 from emu3.mllm import Emu3Tokenizer, Emu3MoEConfig, Emu3CA
-from datasets import Emu3DrivingVAVA_CADataset
+from driving_datasets import Emu3DrivingVAVA_CADataset
 
 
 @dataclass

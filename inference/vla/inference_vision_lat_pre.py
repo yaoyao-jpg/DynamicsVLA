@@ -20,7 +20,7 @@ from emu3.mllm.modeling_emu3 import Emu3LatentActionTokenizer  # noqa: E402
 from transformers import AutoModel, AutoImageProcessor, GenerationConfig  # for vision decode
 from transformers import LogitsProcessor
 from tqdm.auto import tqdm
-from train.datasets import Emu3Driving_LatentActionTokenizer_Dataset  # noqa: E402
+from train.driving_datasets import Emu3Driving_LatentActionTokenizer_Dataset  # noqa: E402
 from types import SimpleNamespace
 from torch.utils.data import DataLoader
 

@@ -7,7 +7,7 @@ import sys
 import pathlib
 import transformers as tf
 sys.path.append("/share/project/yuqi.wang/OmniSim/reference/Emu3")  # 可以去掉，如果不使用Emu3相关数据集
-from datasets import Emu3SFTDataset  # 如果Llama2兼容的数据集已准备好，可以使用它
+from driving_datasets import Emu3SFTDataset  # 如果Llama2兼容的数据集已准备好，可以使用它
 # Import the necessary classes for Llama2
 from transformers import LlamaConfig, LlamaTokenizer, LlamaForCausalLM
 

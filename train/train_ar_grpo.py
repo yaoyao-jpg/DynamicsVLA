@@ -11,7 +11,7 @@ import transformers as tf
 import torch.distributed as dist
 
 # datasets
-from datasets import Emu3DrivingVAVA_AR_Dataset
+from driving_datasets import Emu3DrivingVAVA_AR_Dataset
 
 import sys
 

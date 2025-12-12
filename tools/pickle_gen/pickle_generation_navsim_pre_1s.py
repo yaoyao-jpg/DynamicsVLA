@@ -9,30 +9,30 @@ import yaml
 # project-specific imports
 from pyquaternion import Quaternion
 
-sys.path.append("home/yingyan.li/repo/VLA_Emu_Huawei/tools/pickle_gen")
+sys.path.append("/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/tools/pickle_gen")
 from navsim_coor import StateSE2, convert_absolute_to_relative_se2_array, normalize_angle
 
-split = 'test'
-scene_filter = 'navtest'
-# split = 'trainval'
-# scene_filter = 'navtrain'
+# split = 'test'
+# scene_filter = 'navtest'
+split = 'trainval'
+scene_filter = 'navtrain'
 
 # --- 常量定义 ---
 WINDOW = 12  # 从 -3 … +8 共 12 帧
 CENTER_IDX = 3  # 当前帧在 window 中的索引
 
 # --- 加载nuplan文件 ---
-nuplan_pickle = '/home/yingyan.li/repo/VLA_Emu_Huawei/data/nuplan/processed_data/meta/nuplan_processed_data.pkl'
-nupaln_vq_root = '/home/yingyan.li/repo/VLA_Emu_Huawei/data/nuplan/processed_data/vq_codes_low_res_corrected_merge'
+nuplan_pickle = '/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/nuplan/processed_data/meta/nuplan_processed_data.pkl'
+nupaln_vq_root = '/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/nuplan/processed_data/vq_codes_low_res_corrected_merge'
 with open(nuplan_pickle, 'rb') as f:
     nuplan_data = pickle.load(f)
 
-logs_path = f'/home/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/navsim_logs/{split}'
-dataset_path = "/home/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/processed_data"
-output_path = "/home/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/processed_data/meta"
-vq_dir = f"{dataset_path}/{split}_vq_codes_256_144"
-yaml_file = f'data/navsim/processed_data/scene_files/scene_filter/{scene_filter}.yaml'
-output_file_name = f"navsim_emu_vla_256_144_{split}_pre_1s.pkl"
+logs_path = f'/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/navsim_logs/{split}'
+dataset_path = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/processed_data"
+output_path = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/processed_data/meta"
+vq_dir = f"{dataset_path}/{split}_vq_codes_256_144/"
+yaml_file = f'/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/processed_data/scene_files/scene_filter/{scene_filter}.yaml'
+output_file_name = f"navsim_emu_vla_256_144_{split}_pre_1s_w_token.pkl"
 
 os.makedirs(output_path, exist_ok=True)
 
@@ -161,6 +161,7 @@ not_exist_file_num = 0
 for token in tqdm(token_list, desc="Generating result_file"):
     info = scene_dict_all[token]
     result_file.append({
+        "token": token,
         "text": info["text_list"],  # 可根据需求添加文本
         "image": info["image_vq_list"],  # WINDOW 长度列表
         "action": info["relative_action_list"],
@@ -173,10 +174,10 @@ print(f"Total number of scenes: {len(result_file)}")
 print(f"Number of scenes with no pre_1s_image: {not_exist_file_num}")
 
 # --- Phase 3: 归一化 action_list ---
-sys.path.append("home/yingyan.li/repo/VLA_Emu_Huawei")
+sys.path.append("/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei")
 from train.dataset.normalize_pi0 import RunningStats, save, load
 
-normalizer_path = f"home/yingyan.li/repo/VLA_Emu_Huawei/configs/normalizer_navsim_{split}_debug"
+normalizer_path = f"/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/configs/normalizer_navsim_{split}"
 os.makedirs(normalizer_path, exist_ok=True)
 
 # Initialize RunningStats
@@ -279,6 +280,7 @@ else:
     with open(output_file, 'wb') as f:
         pickle.dump(data_save, f)
     print(f"Processed data saved to {output_file}")
+
 
 
 

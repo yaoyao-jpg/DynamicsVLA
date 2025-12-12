@@ -25,7 +25,7 @@ if emu3_path not in sys.path:
 
 from emu3.mllm import Emu3Base, Emu3Tokenizer
 from train_base import DataArguments
-from datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset
+from driving_datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset
 
 
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):

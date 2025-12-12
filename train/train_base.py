@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from typing import Optional, List
 import pathlib
 import transformers as tf
-from datasets import Emu3SFTDataset
+from driving_datasets import Emu3SFTDataset
+from transformers.trainer_utils import IntervalStrategy
 import sys
 
 # 获取当前脚本的目录
@@ -19,10 +20,11 @@ parent_dir = os.path.dirname(current_dir)
 # 添加reference/Emu3路径到sys.path
 sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig
+from emu3.mllm.modeling_emu3 import Emu3Base, Emu3BaseQuery
 from transformers import AutoModel, Trainer
 
-from datasets import (Emu3DrivingDataset, Emu3Driving_Navsim_2VA_Dataset, Emu3DrivingNuplan6VDynADataset,
-                      Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset, Emu3Driving_Navsim_2VDynA_interleave_Dataset)
+from driving_datasets import (Emu3DrivingDataset, Emu3Driving_Navsim_2VA_Dataset, Emu3DrivingNuplan6VDynADataset,
+                              Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset, Emu3Driving_Navsim_2VDynA_interleave_Dataset)
 from torch.utils.data import WeightedRandomSampler, DataLoader
 
 
@@ -68,7 +70,8 @@ class DataArguments:
     pre_action_frames: int = field(default=3)
     action_hz: float = field(default=2)
     va_pair_num: int = field(default=6)
-    num_latent_tokens: int = field(default=8)
+    num_latent_tokens: int = field(default=None)
+    use_fut_num: int = field(default=None)
 
 
 @dataclass
@@ -81,8 +84,6 @@ class TrainingArguments(tf.TrainingArguments):
     max_position_embeddings: Optional[int] = field(default=None)
     from_scratch: bool = field(default=False)
     dataloader_num_workers: Optional[int] = field(default=0)
-    evaluation_strategy: str = field(default="steps")  # or "epoch"
-    eval_steps: Optional[int] = field(default=1000)  # 每 1000 step 验证一次
     per_device_eval_batch_size: Optional[int] = field(default=1)
     eval_accumulation_steps: Optional[int] = field(default=1)
 

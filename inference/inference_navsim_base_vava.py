@@ -23,9 +23,10 @@ emu3_path = os.path.join(project_root, "reference", "Emu3")
 if emu3_path not in sys.path:
     sys.path.insert(0, emu3_path)
 
-from emu3.mllm import Emu3Base, Emu3Tokenizer
+from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig
+from emu3.mllm.modeling_emu3 import Emu3Base, Emu3BaseQuery
 from train_base import DataArguments
-from datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset
+from driving_datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset
 
 
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):
@@ -49,6 +50,9 @@ def parse_args():
     parser.add_argument("--train_meta_pkl", required=True, type=str)
     parser.add_argument("--input_num_frame", type=int, default=1)
     parser.add_argument("--data_type", type=str, default="navsim_vava")
+    parser.add_argument("--num_latent_tokens", type=int, default=0)
+    parser.add_argument("--use_fut_num", type=int, default=0)
+    parser.add_argument("--dyna_latent_size", type=int, default=0)
     return parser.parse_args()
 
 
@@ -123,12 +127,14 @@ def main():
         action_frames=action_predict_frame,
         cur_frame_idx=3,
         data_type=args.data_type,
-        use_flip=False
+        use_flip=False,
+        num_latent_tokens=args.num_latent_tokens,
+        use_fut_num=args.use_fut_num,
     )
 
     last_token_id = tokenizer.pad_token_id - 1
 
-    dyna_latent_size = 32
+    dyna_latent_size = args.dyna_latent_size
 
     if "dyn" in data_args.data_type:
         allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size - dyna_latent_size  + 1, last_token_id + 1)) + [151845] + [151844] + [151843]
@@ -192,7 +198,7 @@ def main():
             bod_positions = (ids_1d == bod_token_id).nonzero(as_tuple=False).flatten()
             if bod_positions.numel() != 1:
                 raise ValueError
-            cut_idx = bod_positions[1].item()
+            cut_idx = bod_positions[0].item()
         else:
             cut_idx = boa_positions[1].item()
 

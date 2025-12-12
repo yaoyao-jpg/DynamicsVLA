@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Optional, List
 import pathlib
 import transformers as tf
-from datasets import Emu3SFTDataset
+from driving_datasets import Emu3SFTDataset
 import sys
 
 # 获取当前脚本的目录
@@ -21,8 +21,8 @@ sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig, Emu3BaseQuery
 from transformers import AutoModel, Trainer
 
-from datasets import (Emu3DrivingDataset, Emu3Driving_Navsim_2VA_Dataset, Emu3DrivingNuplan6VDynADataset,
-                      Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Query_Dataset)
+from driving_datasets import (Emu3DrivingDataset, Emu3Driving_Navsim_2VA_Dataset, Emu3DrivingNuplan6VDynADataset,
+                              Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Query_Dataset)
 from torch.utils.data import WeightedRandomSampler, DataLoader
 
 

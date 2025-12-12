@@ -13,6 +13,7 @@ from navsim.common.dataloader import SceneLoader
 from navsim.common.dataclasses import SensorConfig, SceneFilter
 from navsim.agents.transfuser.transfuser_config import TransfuserConfig
 from navsim.agents.transfuser.transfuser_features import TransfuserTargetBuilder
+from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 
@@ -67,24 +68,54 @@ def main(cfg: DictConfig) -> None:
     # transfuser_config.bev_pixel_height = transfuser_config.lidar_resolution_height
     target_builder = TransfuserTargetBuilder(config=transfuser_config)
 
-    for idx, token in enumerate(tokens):
-        logger.info("Processing scenario %d / %d: token=%s", idx + 1, len(tokens), token)
+    tokens = scene_loader.tokens
+    num_tokens = len(tokens)
+    logger.info("Number of scenarios to process: %d", num_tokens)
+
+    bev_output_dir = _get_bev_output_dir(cfg)
+    logger.info("Saving BEV semantic maps to: %s", str(bev_output_dir))
+
+    for idx, token in enumerate(tqdm(tokens,total=num_tokens,desc="Processing scenarios",dynamic_ncols=True,)):
+        if (idx + 1) % 100 == 0 or idx == 0:
+            logger.info("Processing scenario %d / %d: token=%s", idx + 1, num_tokens, token)
 
         scene = scene_loader.get_scene_from_token(token)
-        targets: Dict[str, "np.ndarray"] = target_builder.compute_targets(scene)
-        bev_semantic_map = targets["bev_semantic_map"]
+        targets: Dict[str, "np.ndarray"] = target_builder.compute_targets_multi_frame(scene)
+        bev_semantic_map_list = targets["bev_semantic_map"]
 
-        # 转为 numpy，并尽量保持整数标签
-        if hasattr(bev_semantic_map, "detach"):
-            bev_semantic_map = bev_semantic_map.detach()
-        if hasattr(bev_semantic_map, "cpu"):
-            bev_array = bev_semantic_map.cpu().numpy()
+        def convert_tensor_to_numpy(tensor_like):
+            """Safely convert tensor to numpy array"""
+            if hasattr(tensor_like, 'detach'):
+                tensor_like = tensor_like.detach()
+            if hasattr(tensor_like, 'cpu'):
+                tensor_like = tensor_like.cpu()
+            if hasattr(tensor_like, 'numpy'):
+                return tensor_like.numpy()
+            return np.array(tensor_like)
+
+        # Ensure we always work with a list
+        if not isinstance(bev_semantic_map_list, (list, tuple)):
+            bev_semantic_map_list = [bev_semantic_map_list]
+
+        # Convert all items to numpy arrays first
+        bev_arrays = [convert_tensor_to_numpy(item) for item in bev_semantic_map_list]
+
+        # Check if all arrays have identical shapes
+        shapes = [arr.shape for arr in bev_arrays]
+        if len(set(shapes)) == 1:
+            # Stack into single numeric array: [num_frames, height, width]
+            bev_array = np.stack(bev_arrays)
+            # Convert dtype for numeric array
+            bev_array = bev_array.astype(np.uint8)
         else:
-            bev_array = np.array(bev_semantic_map)
+            # Handle ragged arrays (different shapes) - use object dtype
+            logger.warning("Ragged BEV arrays for token %s: shapes=%s. Saving as object array.", token, shapes)
+            bev_array = np.empty(len(bev_arrays), dtype=object)
+            bev_array[:] = bev_arrays
 
-        # 保存为 {token}.npy
+        # Save to file
         output_path = bev_output_dir / f"{token}.npy"
-        np.save(output_path, bev_array.astype(np.int64))
+        np.save(output_path, bev_array)
 
     logger.info("Finished saving BEV semantic maps for %d scenarios.", len(tokens))
 

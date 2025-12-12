@@ -10,6 +10,7 @@ from typing import Optional, List, Tuple
 import torch
 import transformers as tf
 from torch.utils.data import Subset
+from transformers.trainer_utils import IntervalStrategy
 
 # Local imports (dataset + tokenizer)
 import sys
@@ -19,9 +20,14 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 
-from emu3.mllm import Emu3Tokenizer  # noqa: E402
-from emu3.mllm import Emu3Config, Emu3LatentActionTokenizer_raw_image_based, Emu3LatentActionTokenizer_raw_video_based
-from datasets import Emu3Driving_LatentActionTokenizer_raw_image_Dataset, Emu3Driving_LatentActionTokenizer_raw_video_Dataset  # noqa: E402
+from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig # noqa: E402
+from emu3.mllm.modeling_emu3 import Emu3LatentActionTokenizer_raw_image_based, Emu3LatentActionTokenizer_bev_based, Emu3LatentActionTokenizer_raw_video_based
+
+from driving_datasets import (
+    Emu3Driving_LatentActionTokenizer_raw_image_Dataset,
+    Emu3Driving_LatentActionTokenizer_raw_video_Dataset,
+    Emu3Driving_LatentActionTokenizer_bev_Dataset,
+)  # noqa: E402
 
 
 class LATTrainer(tf.Trainer):
@@ -50,8 +56,8 @@ class LATTrainer(tf.Trainer):
         self._acc_sum.clear()
         self._acc_n = 0
 
-    def training_step(self, model, inputs):
-        loss = super().training_step(model, inputs)
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        loss = super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
         m = getattr(model, "module", model)  # 兼容 DDP/AMP/FS
         logs = getattr(m, "_last_logs", None)
         if logs:
@@ -117,6 +123,7 @@ class ModelArguments:
     """Arguments for model/tokenizer loading."""
     model_name_or_path: Optional[str] = field(default="BAAI/Emu3-Gen")
     model_config_path: Optional[str] = field(default=None)  # If provided, load config from here
+    bev_model_config_path: Optional[str] = field(default=None)  # Optional BEV aux model config
 
 
 @dataclass
@@ -153,7 +160,10 @@ class DataArguments:
     action_dim: int = field(default=3)  # Action dimension for Pi0 model
     pre_action_frames: int = field(default=3)
     is_train: bool = field(default=True)
-    data_type: str = field(default="video")
+    data_type: str = field(default="image")
+    bev_root: Optional[str] = field(default="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/BEV_maps")
+    bev_future_offset: int = field(default=2)
+    bev_num_classes: int = field(default=7)
 
 
 @dataclass
@@ -167,8 +177,6 @@ class TrainingArguments(tf.TrainingArguments):
     max_position_embeddings: Optional[int] = field(default=None)
     from_scratch: bool = field(default=False)
     dataloader_num_workers: Optional[int] = field(default=0)
-    evaluation_strategy: str = field(default="steps")  # or "epoch"
-    eval_steps: Optional[int] = field(default=1000)     # 每 1000 step 验证一次
     per_device_eval_batch_size: Optional[int] = field(default=1)
     eval_accumulation_steps: Optional[int] = field(default=1)
 
@@ -176,6 +184,8 @@ class TrainingArguments(tf.TrainingArguments):
 def get_dataset(data_args: DataArguments, tokenizer: Emu3Tokenizer):
     if data_args.data_type == "video":
         return Emu3Driving_LatentActionTokenizer_raw_video_Dataset(data_args, tokenizer=tokenizer)
+    if data_args.data_type == "bev":
+        return Emu3Driving_LatentActionTokenizer_bev_Dataset(data_args, tokenizer=tokenizer)
     else:
         return Emu3Driving_LatentActionTokenizer_raw_image_Dataset(data_args, tokenizer=tokenizer)
 
@@ -197,11 +207,17 @@ def update_configs(model_config, args, fields):
     for f in fields:
         cross_update(model_config, args, f)
 
-def load_model(data_args: DataArguments, model_config: Emu3Config) -> Emu3LatentActionTokenizer_raw_image_based:
+def load_model(
+    data_args: DataArguments,
+    model_config: Emu3Config,
+    bev_model_config: Optional[Emu3Config] = None,
+) -> Emu3LatentActionTokenizer_raw_image_based:
     if data_args.data_type == "video":
         return Emu3LatentActionTokenizer_raw_video_based(config=model_config)
+    elif data_args.data_type == "bev":
+        return Emu3LatentActionTokenizer_bev_based(config=model_config)
     else:
-        return Emu3LatentActionTokenizer_raw_image_based(config=model_config)
+        return Emu3LatentActionTokenizer_raw_image_based(config=model_config, bev_aux_config=bev_model_config)
 
 
 def train():
@@ -230,6 +246,10 @@ def train():
     else:
         model_config = Emu3Config.from_pretrained(model_args.model_name_or_path)
 
+    bev_model_config = None
+    if model_args.bev_model_config_path:
+        bev_model_config = Emu3Config.from_pretrained(model_args.bev_model_config_path)
+
     # Update selected fields from training args/data args
     update_configs(model_config, training_args, ["image_area", "max_position_embeddings"])
     model_config.ignore_index = getattr(data_args, "ignore_index", -100)
@@ -237,7 +257,7 @@ def train():
         model_config.torch_dtype = torch.bfloat16
 
     # Instantiate model
-    model = load_model(data_args, model_config)
+    model = load_model(data_args, model_config, bev_model_config=bev_model_config)
 
     # Trainer setup (logs ce_loss, vq_loss, total_loss per optimizer step)
     trainer = LATTrainer(

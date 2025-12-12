@@ -1129,6 +1129,12 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
             self._Q01 = np.array([-0.01789146974507183, -0.19088272509455573, -0.1892357842470911], dtype=np.float64)
             self._Q99 = np.array([6.199554522088146, 0.24262804072441968, 0.1804889553518122], dtype=np.float64)
 
+        # Optional BEV support (for aux BEV loss in LAT)
+        self.use_bev = hasattr(args, "bev_root") and args.bev_root is not None
+        self.bev_root = getattr(args, "bev_root", "")
+        self.bev_future_offset = int(getattr(args, "bev_future_offset", 2))
+        self.bev_num_classes = int(getattr(args, "bev_num_classes", 7))
+
     def train_test_split(self, test_size=0.01, seed=42):
         total_size = len(self.data)
         all_indices = np.arange(total_size)
@@ -1182,16 +1188,33 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
             yaw += dyaw
         return np.array([x, y, yaw])
 
+    def _load_bev_sequence(self, token: str) -> np.ndarray:
+        bev_path = osp.join(self.bev_root, f"{token}.npy")
+        if not osp.exists(bev_path):
+            raise FileNotFoundError(f"BEV map not found at {bev_path}")
+        bev = np.load(bev_path)
+        if bev.ndim != 3:
+            raise ValueError(f"Expected BEV map with 3 dims [T,H,W], got shape {bev.shape} at {bev_path}")
+        return bev
+
     def __len__(self):
         if self.use_nuplan_data:
             return len(self.indices) * 200
-        return len(self.indices)
+        return len(self.indices) * 10
 
     def __getitem__(self, index: int):
         len_data = len(self.indices)
         index = index % len_data
         real_index = self.indices[index]  # 用视图索引映射到原始 data
         scene = self.data[real_index]
+
+        # token（如存在）转为 uint8 tensor
+        token = scene.get("token", None)
+        if token is not None:
+            b = bytes.fromhex(token)
+            token = torch.tensor(list(b), dtype=torch.uint8)
+        else:
+            token = torch.zeros(8, dtype=torch.uint8)
 
         if self.random_pair_sampling:
             if self.use_nuplan_data:
@@ -1221,14 +1244,31 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
         else:
             img_fut_raw = self.load_raw_image_tensor(image_tokens_path[cur_idx + 2])
 
-        return {
+        sample = {
             "input_ids": torch.tensor([0]),
             "img_cur_raw": img_cur_raw,
             "img_fut_raw": img_fut_raw,
             "fut_action": torch.tensor(np.array(fut_action)),
             "abs_fut_action": torch.tensor(abs_fut_action),
             "cmd": self.prompt2vec[prompt],
+            "token": token,
         }
+
+        # Optional BEV maps for auxiliary loss
+        if self.use_bev:
+            token_hex = scene.get("token", None)
+            if token_hex is None:
+                raise ValueError("use_bev is True but scene has no 'token' field.")
+            bev_seq = self._load_bev_sequence(token_hex)
+            target_idx = cur_idx + self.bev_future_offset
+            if target_idx >= bev_seq.shape[0]:
+                raise ValueError(f"BEV sequence too short: len={bev_seq.shape[0]}, required index {target_idx}")
+            bev_cur = torch.from_numpy(bev_seq[cur_idx]).long()
+            bev_fut = torch.from_numpy(bev_seq[target_idx]).long()
+            sample["bev_cur_map"] = bev_cur
+            sample["bev_fut_map"] = bev_fut
+
+        return sample
 
 
 class Emu3Driving_LatentActionTokenizer_raw_video_Dataset(Emu3Driving_LatentActionTokenizer_raw_image_Dataset):
@@ -1293,6 +1333,117 @@ class Emu3Driving_LatentActionTokenizer_raw_video_Dataset(Emu3Driving_LatentActi
             "img_fut_raw_video": img_fut_raw_video, # [T, 3, 144, 256]
             "abs_fut_action": abs_fut_actions, #   [T, 3]
             "cmd": self.prompt2vec[prompt],
+        }
+
+
+class Emu3Driving_LatentActionTokenizer_bev_Dataset(Emu3SFTDataset):
+    """
+    Latent action tokenizer dataset for BEV segmentation maps.
+    Mirrors the raw-image LAT dataset but loads BEV maps from disk using the scene token.
+    Each BEV .npy has shape [T, 128, 256] with integer classes in [0, bev_num_classes).
+    """
+
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer", is_train: bool = True):
+        super().__init__()
+        self.args = args
+        self.tokenizer = tokenizer
+        with open(args.data_path, "rb") as f:
+            self.data = pickle.load(f)
+
+        self.indices = np.arange(len(self.data))
+        self.is_train = is_train
+        self.random_pair_sampling = is_train
+        self.rng = random.Random(args.seed if hasattr(args, "seed") else 42)
+        self.cur_idx = getattr(args, "cur_frame_idx", 3)
+
+        self.bev_root = getattr(args, "bev_root", "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/BEV_maps")
+        self.future_offset = int(getattr(args, "bev_future_offset", 2))
+        self.num_classes = int(getattr(args, "bev_num_classes", 7))
+
+    def train_test_split(self, test_size=0.01, seed=42):
+        total_size = len(self.data)
+        all_indices = np.arange(total_size)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(all_indices)
+
+        split = int(total_size * (1 - test_size))
+        train_indices = all_indices[:split]
+        val_indices = all_indices[split:]
+
+        train_set = copy.copy(self)
+        val_set = copy.copy(self)
+
+        train_set.indices = train_indices
+        val_set.indices = val_indices
+
+        train_set.is_train = True
+        val_set.is_train = False
+
+        train_set.random_pair_sampling = True
+        val_set.random_pair_sampling = False
+
+        return {"train": train_set, "test": val_set}
+
+    def __len__(self):
+        # Keep the same upsampling strategy as the raw-image LAT dataset for better randomness
+        return len(self.indices) * 10
+
+    def _load_bev_sequence(self, token: str) -> np.ndarray:
+        bev_path = osp.join(self.bev_root, f"{token}.npy")
+        if not osp.exists(bev_path):
+            raise FileNotFoundError(f"BEV map not found at {bev_path}")
+        bev = np.load(bev_path)
+        if bev.ndim != 3:
+            raise ValueError(f"Expected BEV map with 3 dims [T,H,W], got shape {bev.shape} at {bev_path}")
+        return bev
+
+    def _sample_cur_idx(self, seq_len: int) -> int:
+        max_start = seq_len - self.future_offset - 1
+        if max_start < 0:
+            raise ValueError(f"Sequence too short ({seq_len}) for future_offset={self.future_offset}")
+        if self.random_pair_sampling:
+            return self.rng.randint(0, max_start)
+        return min(self.cur_idx, max_start)
+
+    def _token_to_tensor(self, token_hex):
+        if token_hex is None:
+            return torch.zeros(8, dtype=torch.uint8)
+        if isinstance(token_hex, str):
+            try:
+                b = bytes.fromhex(token_hex)
+                return torch.tensor(list(b), dtype=torch.uint8)
+            except Exception:
+                return torch.zeros(8, dtype=torch.uint8)
+        return torch.tensor(token_hex, dtype=torch.uint8)
+
+    def __getitem__(self, index: int):
+        len_data = len(self.indices)
+        index = index % len_data
+        real_index = self.indices[index]
+        scene = self.data[real_index]
+
+        token_hex = scene.get("token", None)
+        bev_seq = self._load_bev_sequence(token_hex)
+
+        cur_idx = self._sample_cur_idx(bev_seq.shape[0])
+        fut_idx = cur_idx + self.future_offset
+
+        bev_cur = torch.from_numpy(bev_seq[cur_idx]).long()
+        bev_fut = torch.from_numpy(bev_seq[fut_idx]).long()
+
+        if bev_cur.max() >= self.num_classes or bev_fut.max() >= self.num_classes:
+            raise ValueError(
+                f"BEV classes exceed configured num_classes={self.num_classes} (max_cur={int(bev_cur.max())}, "
+                f"max_fut={int(bev_fut.max())})"
+            )
+
+        token_tensor = self._token_to_tensor(token_hex)
+
+        return {
+            "input_ids": torch.tensor([0]),
+            "bev_cur_map": bev_cur,
+            "bev_fut_map": bev_fut,
+            "token": token_tensor,
         }
 
 
@@ -1857,6 +2008,20 @@ class Emu3Driving_Navsim_2VA_Dataset(Emu3SFTDataset):
         self.indices = np.arange(len(self.data))
         self.is_train = True
 
+    def norm_key(self,path: str) -> str:
+        """
+        把路径规一化成: scene/file.npy
+        比如:
+          '/mnt/vdb1/.../2021.10.05.07.49.39_veh-52_00934_01406/2e4733c788705e30.npy'
+        -> '2021.10.05.07.49.39_veh-52_00934_01406/2e4733c788705e30.npy'
+        """
+        p = os.path.normpath(path)
+        parts = p.split(os.sep)
+        if len(parts) >= 2:
+            return parts[-2] + '/' + parts[-1]
+        else:
+            return parts[-1]
+
     def frames_to_tensor(self, img_list, action_prompt, action_len, start_idx=3):
         """
         Navsim 简化版采样：
@@ -1866,11 +2031,12 @@ class Emu3Driving_Navsim_2VA_Dataset(Emu3SFTDataset):
         """
         start_idx = start_idx
         image_path = img_list[start_idx]
-        # 如果不存在image_path，则replace 路径
-        if not os.path.exists(image_path):
-            image_path = image_path.replace("/home/yingyan.li/repo/VLA_Emu_Huawei", "/sda1/shuyao_shang/VLA_Emu_Huawei")
-            image_path = image_path.replace("/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei","/sda1/shuyao_shang/VLA_Emu_Huawei")
-        frame = np.load(image_path).reshape(1, 18, 32)
+        image_path = self.norm_key(image_path)
+
+        npy_base_path = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/nuplan/processed_data/vq_codes_low_res_corrected_merge"
+        npy_path = os.path.join(npy_base_path, image_path)
+
+        frame = np.load(npy_path).reshape(1, 18, 32)
         img_tensor = torch.from_numpy(frame)  # [1, 18, 32]
 
         selected_actions = np.array(action_prompt[start_idx:start_idx + action_len])
@@ -2029,6 +2195,108 @@ class Emu3Driving_Navsim_2VA_Dataset(Emu3SFTDataset):
         sample["token"] = token
 
         return sample
+
+
+class Emu3Driving_Navsim_2VA_GRPO_Dataset(Emu3Driving_Navsim_2VA_Dataset):
+    """
+    Dataset tailored for TRL GRPO training on Navsim 2VA.
+
+    - Emits a single `prompt` string that already contains the pre-1s context and history actions.
+    - The prompt ends with `<boa>` so the policy only needs to generate the current action tokens up to `<eoa>`.
+    - Returns the Navsim `token` (hex string) so the reward function can fetch the metric cache.
+    """
+
+    def __len__(self):
+        return len(self.data)
+
+    def train_test_split(self, test_size=0.05, seed=42):
+        total_size = len(self.data)
+        indices = np.arange(total_size)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(indices)
+
+        split = int(total_size * (1 - test_size))
+        train_indices = indices[:split]
+        val_indices = indices[split:]
+
+        train_set = Subset(self, train_indices)
+        val_set = Subset(self, val_indices)
+        return {"train": train_set, "test": val_set}
+
+    def _decode_ids(self, ids: List[int]) -> str:
+        """Decode a list of token ids without cleaning or dropping special tokens."""
+        if len(ids) == 0:
+            return ""
+        tensor_ids = torch.tensor(ids, dtype=torch.long)
+        return self.tokenizer.decode(
+            tensor_ids,
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+
+    def __getitem__(self, index: int):
+        scene = self.data[index]
+
+        token_hex = scene.get("token", "")
+        prompt = scene["text"][self.cur_idx]
+        image_tokens_path = scene["image"]
+
+        pre_prompt = scene["pre_1s_text"][self.cur_idx]
+        pre_image_tokens_path = scene["pre_1s_image"]
+
+        action = scene["action"]
+        pre_action = scene["pre_1s_action"]
+
+        image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, action_prompt=action, action_len=8)
+        pre_image_tokens, pre_action_tokens = self.frames_to_tensor(pre_image_tokens_path, action_prompt=pre_action, action_len=2)
+        pre_action_tokens = np.array(pre_action_tokens)
+
+        if isinstance(action_tokens, list):
+            tensor_list = [torch.tensor(item).unsqueeze(0) for item in action_tokens]
+            action_tokens = torch.cat(tensor_list, dim=0)
+        if isinstance(pre_action_tokens, list):
+            pre_tensor_list = [torch.tensor(item).unsqueeze(0) for item in pre_action_tokens]
+            pre_action_tokens = torch.cat(pre_tensor_list, dim=0)
+
+        self.last_vocab_idx = self.tokenizer.pad_token_id - 1
+        action_ids = self.action_tokenizer(action_tokens)[0]
+        action_ids = [self.last_vocab_idx - id for id in action_ids]
+        pre_action_ids = self.action_tokenizer(pre_action_tokens)[0]
+        pre_action_ids = [self.last_vocab_idx - id for id in pre_action_ids]
+
+        previous_actions = np.array(action[0:self.cur_idx])
+        previous_action_ids = self.action_tokenizer(previous_actions)[0]
+        previous_action_ids = [self.last_vocab_idx - id for id in previous_action_ids]
+
+        pre_previous_actions = np.array(pre_action[0:self.cur_idx])
+        pre_previous_action_ids = self.action_tokenizer(pre_previous_actions)[0]
+        pre_previous_action_ids = [self.last_vocab_idx - id for id in pre_previous_action_ids]
+
+        image_prompt = self.format_video_prompt(image_tokens)
+        pre_image_prompt = self.format_video_prompt(pre_image_tokens)
+
+        pre_action_text = self._decode_ids(self.wrap_action_sequence(pre_action_ids).tolist())
+        previous_action_text = self._decode_ids(previous_action_ids)
+        pre_previous_action_text = self._decode_ids(pre_previous_action_ids)
+
+        prompt_text = "".join(
+            [
+                self.tokenizer.bos_token,
+                pre_prompt,
+                pre_image_prompt,
+                pre_previous_action_text,
+                pre_action_text,
+                prompt,
+                image_prompt,
+                previous_action_text,
+                self.tokenizer.boa_token,
+            ]
+        )
+
+        return {
+            "prompt": prompt_text,
+            "token": token_hex,
+        }
 
 
 class Emu3Driving_Navsim_2VDynA_Dataset_pre(Emu3Driving_Navsim_2VA_Dataset):
@@ -2231,6 +2499,9 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
 
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
         super().__init__(args, tokenizer=tokenizer)
+        self.num_latent_tokens = args.num_latent_tokens
+        self.use_fut_num = args.use_fut_num
+        assert self.num_latent_tokens and self.use_fut_num, "num_latent_tokens and use_fut_num must be set"
 
     def wrap_dynamic_sequence(self, dynamic_ids: List[int]) -> torch.Tensor:
         dyn_begin = self.tokenizer.encode(self.tokenizer.bod_token)[0]
@@ -2282,7 +2553,185 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         dyn_lat = scene["dyn_lat"]
 
         # 取前N个动态码
-        dyn_lat = dyn_lat[:16]
+        dyn_lat = dyn_lat[:self.num_latent_tokens*self.use_fut_num]
+
+        # 图像与动作采样
+        image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, action_prompt=action, action_len=8)
+        pre_image_tokens, pre_action_tokens = self.frames_to_tensor(pre_image_tokens_path, action_prompt=pre_action, action_len=2)
+        pre_action_tokens = np.array(pre_action_tokens)
+
+        # fast 动作离散化
+        if isinstance(action_tokens, list):
+            tensor_list = [torch.tensor(item).unsqueeze(0) for item in action_tokens]
+            action_tokens = torch.cat(tensor_list, dim=0)
+        if isinstance(pre_action_tokens, list):
+            pre_tensor_list = [torch.tensor(item).unsqueeze(0) for item in pre_action_tokens]
+            pre_action_tokens = torch.cat(pre_tensor_list, dim=0)
+
+        self.last_vocab_idx = self.tokenizer.pad_token_id - 1
+        action_ids = self.action_tokenizer(action_tokens)[0]
+        action_ids = [self.last_vocab_idx - id for id in action_ids]
+        pre_action_ids = self.action_tokenizer(pre_action_tokens)[0]
+        pre_action_ids = [self.last_vocab_idx - id for id in pre_action_ids]
+
+        # 文本+图像 prompt
+        image_prompt = self.format_video_prompt(image_tokens)
+        input_text = prompt + image_prompt
+
+        pre_image_prompt = self.format_video_prompt(pre_image_tokens)
+        pre_input_text = self.tokenizer.bos_token + pre_prompt + pre_image_prompt
+
+        # tokenizer 编码 + 视觉 token
+        sample = self.tokenizer(input_text, padding=False, return_token_type_ids=False, return_tensors="pt")
+        labels = sample["input_ids"]
+        labels = torch.where(torch.logical_and(labels >= self.bov, labels <= self.eov), labels, self.args.ignore_index)
+        sample["labels"] = labels
+        for k, v in sample.items():
+            sample[k] = v.squeeze(0)
+
+        pre_sample = self.tokenizer(pre_input_text, padding=False, return_token_type_ids=False, return_tensors="pt")
+        pre_labels = pre_sample["input_ids"]
+        pre_labels = torch.where(torch.logical_and(pre_labels >= self.bov, pre_labels <= self.eov), pre_labels, self.args.ignore_index)
+        pre_sample["labels"] = pre_labels
+        for k, v in pre_sample.items():
+            pre_sample[k] = v.squeeze(0)
+
+        # 追加 previous actions（不计 loss）
+        previous_actions = action[0:self.cur_idx]
+        previous_action_ids = self.action_tokenizer(previous_actions)[0]
+        previous_action_ids = [self.last_vocab_idx - id for id in previous_action_ids]
+
+        previous_action_sample = torch.tensor(previous_action_ids, dtype=torch.long)
+        previous_action_mask = torch.ones_like(previous_action_sample, dtype=torch.long)
+        previous_action_label = torch.full_like(previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+        pre_previous_actions = np.array(pre_action[0:self.cur_idx])
+        pre_previous_action_ids = self.action_tokenizer(pre_previous_actions)[0]
+        pre_previous_action_ids = [self.last_vocab_idx - id for id in pre_previous_action_ids]
+
+        pre_previous_action_sample = torch.tensor(pre_previous_action_ids, dtype=torch.long)
+        pre_previous_action_mask = torch.ones_like(pre_previous_action_sample, dtype=torch.long)
+        pre_previous_action_label = torch.full_like(pre_previous_action_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+        for key, value in zip(["input_ids", "attention_mask", "labels"], [previous_action_sample, previous_action_mask, previous_action_label]):
+            sample[key] = torch.cat([sample[key], value], dim=-1)
+
+        for key, value in zip(["input_ids", "attention_mask", "labels"], [pre_previous_action_sample, pre_previous_action_mask, pre_previous_action_label]):
+            pre_sample[key] = torch.cat([pre_sample[key], value], dim=-1)
+
+        # 只在最后一段 action 上监督：先把已有 labels 清成 ignore
+        if self.apply_loss_on_only_action:
+            sample["labels"] = torch.full_like(sample["labels"], self.args.ignore_index)
+            pre_sample["labels"] = torch.full_like(pre_sample["labels"], self.args.ignore_index)
+
+        # 动态码 -> vocab 映射（放在 action token 段之前）
+        pad_id = getattr(self.tokenizer, "pad_token_id", 151643)
+        last_action_token_id = pad_id - 1
+        action_vocab_size = 2048
+        last_dynamic_token_id = last_action_token_id - action_vocab_size
+
+        def map_dyn(lat):
+            arr = np.asarray(lat, dtype=np.int64)
+            # assert必须在0-127之间
+            assert (arr >= 0).all() and (arr <= 127).all(), f"Invalid dynamic latent: {arr}"
+            ids = last_dynamic_token_id - torch.tensor(arr, dtype=torch.long)
+            return ids.tolist()
+
+        dyn_ids = map_dyn(dyn_lat)
+
+        # 段 1：pre_1s Image + Pre_Action + <boa> pre_action <eoa>
+        pre_sample = self.append_action_to_sample_with_labels(pre_sample, pre_action_ids, add_action_label=True)
+
+        # 段 2：当前 Image + Pre_Action + <bod> dyn <eod> + <boa> action <eoa>
+        sample = self.append_dynamic_to_sample_with_labels(sample, dyn_ids, add_dynamic_label=True)
+        sample = self.append_action_to_sample_with_labels(sample, action_ids, add_action_label=True)
+
+        # 拼接 pre_1s 段和当前段
+        for k, _ in sample.items():
+            sample[k] = torch.cat([pre_sample[k], sample[k]], dim=-1)
+
+        # 额外返回连续动作与 cmd
+        sample["action"] = torch.tensor(action_tokens, dtype=torch.float)
+        sample["pre_action"] = torch.tensor(np.array(action[0:self.cur_idx]), dtype=torch.float)
+        sample["cmd"] = self.prompt2vec[prompt]
+
+        # padding
+        sample = self.tokenizer.pad(sample, padding="max_length", return_tensors="pt")
+
+        for k, v in sample.items():
+            sample[k] = v.squeeze(0)
+
+        sample["labels"] = self.pad_tensor(sample["labels"],self.tokenizer.model_max_length,self.args.ignore_index)
+
+        sample["token"] = token
+
+        return sample
+
+
+class Emu3Driving_Navsim_2VDynA_Dataset_resample(Emu3Driving_Navsim_2VA_Dataset):
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
+        super().__init__(args, tokenizer=tokenizer)
+
+        # new_data_path = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/nuplan/processed_data/meta/nuplan_processed_data_w_lat_singapore.pkl"
+        # with open(new_data_path, "rb") as f:
+        #     self.supp_data = pickle.load(f)
+        # self.data += self.supp_data
+
+        self.num_latent_tokens = args.num_latent_tokens
+        self.use_fut_num = args.use_fut_num
+        assert self.num_latent_tokens and self.use_fut_num, "num_latent_tokens and use_fut_num must be set"
+
+    def wrap_dynamic_sequence(self, dynamic_ids: List[int]) -> torch.Tensor:
+        dyn_begin = self.tokenizer.encode(self.tokenizer.bod_token)[0]
+        dyn_end = self.tokenizer.encode(self.tokenizer.eod_token)[0]
+        wrapped = [dyn_begin] + list(dynamic_ids) + [dyn_end]
+        return torch.tensor(wrapped, dtype=torch.long)
+
+    def append_dynamic_to_sample_with_labels(self, sample, dynamic_ids: List[int], add_dynamic_label: bool = False):
+        """
+        Append dynamic sequence [<bod>, ids..., <eod>] to sample.
+
+        When add_dynamic_label is False, labels for this segment are all ignore_index.
+        """
+        pad_token = self.tokenizer.encode(self.tokenizer.pad_token)[0]
+        dyn_sample = self.wrap_dynamic_sequence(dynamic_ids)
+        dyn_mask = torch.ones_like(dyn_sample, dtype=torch.long)
+
+        if add_dynamic_label:
+            dyn_labels = dyn_sample.clone()
+        else:
+            dyn_labels = torch.full_like(dyn_sample, fill_value=self.args.ignore_index, dtype=torch.long)
+
+        for key, value in zip(["input_ids", "attention_mask", "labels"], [dyn_sample, dyn_mask, dyn_labels]):
+            sample[key] = torch.cat([sample[key], value], dim=-1)
+
+        return sample
+
+    def __getitem__(self, index: int):
+        scene = self.data[index]
+
+        # token（如存在）转为 uint8 tensor
+        token = scene.get("token", None)
+        if token is not None:
+            b = bytes.fromhex(token)
+            token = torch.tensor(list(b), dtype=torch.uint8)
+        else:
+            token = torch.zeros(8, dtype=torch.uint8)
+
+        prompt = scene["text"][self.cur_idx]
+        image_tokens_path = scene["image"]
+
+        pre_prompt = scene["pre_1s_text"][self.cur_idx]
+        pre_image_tokens_path = scene["pre_1s_image"]
+
+        action = scene["action"]
+        pre_action = scene["pre_1s_action"]
+
+        # 从 pickle 读取动态 latent
+        dyn_lat = scene["dyn_lat"]
+
+        # 取前N个动态码
+        dyn_lat = dyn_lat[:self.num_latent_tokens*self.use_fut_num]
 
         # 图像与动作采样
         image_tokens, action_tokens = self.frames_to_tensor(image_tokens_path, action_prompt=action, action_len=8)
