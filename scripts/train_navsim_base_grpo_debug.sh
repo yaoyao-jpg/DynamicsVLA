@@ -60,7 +60,7 @@ torchrun \
     --data_path ${DATAPATH} \
     --norm_stats_path ${NORM_STATS_PATH} \
     --metric_cache_root ${METRIC_CACHE_ROOT} \
-    --max_steps 2000 \
+    --max_steps 3000 \
     --dataloader_num_workers 0 \
     --lr_scheduler_type cosine_with_min_lr \
     --warmup_steps 200 \
@@ -70,12 +70,12 @@ torchrun \
     --max_position_embeddings 1450 \
     --logging_steps 5 \
     --gradient_checkpointing True \
-    --gradient_accumulation_steps 2 \
+    --gradient_accumulation_steps 3 \
     --save_strategy no \
     --report_to tensorboard \
     --num_generations 8 \
     --max_completion_length 15 \
-    --beta 0.01 \
+    --beta 0.04 \
     --use_vllm False
 
 # Add deepspeed or other flags manually if needed for further testing.
