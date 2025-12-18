@@ -338,8 +338,11 @@ class Emu3MoEConfig(PretrainedConfig):
         eol_token_id: int = 151846,
         eof_token_id: int = 151847,
         bod_token_id: int = 151842,
-        eod_token_id: int = 151843,
-        boa_token_id: int = 151844,
+        eod_token_id: int = 151843,  # new
+        boa_token_id: int = 151844,  # new
+        eoa_token_id: int = 151845,
+        fut_token_id: int = 151841,  # new
+        dyn_token_id: int = 151840,  # new
         image_area: int = 720 * 720, 
         pretraining_tp: int = 1,
         tie_word_embeddings: bool = False,
@@ -381,8 +384,6 @@ class Emu3MoEConfig(PretrainedConfig):
         self.eoi_token_id = eoi_token_id
         self.eol_token_id = eol_token_id
         self.eof_token_id = eof_token_id
-        self.bod_token_id = bod_token_id
-        self.eod_token_id = eod_token_id
         self.image_area = image_area
 
         self.action_experts = action_experts
@@ -391,6 +392,11 @@ class Emu3MoEConfig(PretrainedConfig):
         self.vision_loss_weight = vision_loss_weight
         self.eov_token_id = eov_token_id
         self.bov_token_id = bov_token_id
+        self.eoa_token_id = eoa_token_id
+        self.bod_token_id = bod_token_id # new
+        self.eod_token_id = eod_token_id # new
+        self.fut_token_id = fut_token_id # new
+        self.dyn_token_id = dyn_token_id # new
         self.qkv_bias = qkv_bias
 
         super().__init__(

@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 
-# Single-GPU debug run (no vLLM)
 WORLD_SIZE=1
 RANK=0
 MASTER_ADDR=127.0.0.1
 MASTER_PORT=23522
 
-NGPUS=1
-export CUDA_VISIBLE_DEVICES=0
+NGPUS=8
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
 use_l40=False
 
@@ -18,7 +17,7 @@ if [ "$use_l40" == "True" ]; then
 else
   CODE_DIR='/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei'
   DATA_DIR='/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei'
-  METRIC_CACHE_ROOT=/mnt/vdb1/yingyan.li/navsim/cache/test_cache/metric_cache
+  METRIC_CACHE_ROOT=/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/metric_cache/trainval
 fi
 
 DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_token.pkl"
@@ -39,48 +38,44 @@ torchrun \
     --master_addr=${MASTER_ADDR} \
     --master_port=${MASTER_PORT} \
     train/train_base_grpo.py \
-    --model_name_or_path ${DATA_DIR}/logs/train_navsim_base_vava_4k_wo_v_loss \
+    --model_name_or_path ${CODE_DIR}/logs/train_navsim_base_vava_4k_wo_v_loss \
     --model_config_path ${CODE_DIR}/configs/base_fast_video.json \
     --data_type ${DATA_TYPE} \
     --actions True \
     --actions_format fast \
     --action_tokenizer_path ${ACTION_TOKENIZER_PATH} \
     --use_previous_actions True \
-    --deepspeed scripts/sft/zero3.json \
+    --deepspeed scripts/sft/zero3_offload.json \
     --output_dir logs/${EXP_NAME} \
-    --learning_rate 8e-5 \
+    --learning_rate 5e-6 \
     --null_prompt_prob 0.15 \
     --weight_decay 0.1 \
-    --min_learning_rate 1e-6 \
-    --max_grad_norm 5.0 \
+    --min_learning_rate 1e-8 \
+    --max_grad_norm 0.5 \
     --adam_beta1 0.9 \
-    --adam_beta2 0.95 \
+    --adam_beta2 0.999 \
     --adam_epsilon 1e-6 \
     --bf16 True \
     --tf32 True \
     --data_path ${DATAPATH} \
     --norm_stats_path ${NORM_STATS_PATH} \
     --metric_cache_root ${METRIC_CACHE_ROOT} \
-    --max_steps 200 \
-    --dataloader_num_workers 4 \
+    --max_steps 2000 \
+    --dataloader_num_workers 0 \
     --lr_scheduler_type cosine_with_min_lr \
-    --warmup_steps 10 \
-    --per_device_train_batch_size 2 \
+    --warmup_steps 200 \
+    --per_device_train_batch_size 4 \
     --frames 1 \
     --action_frames 8 \
     --max_position_embeddings 1450 \
-    --seed 42 \
-    --logging_steps 10 \
+    --logging_steps 5 \
     --gradient_checkpointing True \
-    --gradient_accumulation_steps 1 \
+    --gradient_accumulation_steps 2 \
     --save_strategy no \
-    --evaluation_strategy no \
-    --eval_steps 1000000 \
-    --per_device_eval_batch_size 1 \
-    --eval_accumulation_steps 1 \
     --report_to tensorboard \
-    --num_generations 2 \
+    --num_generations 8 \
     --max_completion_length 15 \
+    --beta 0.01 \
     --use_vllm False
 
 # Add deepspeed or other flags manually if needed for further testing.

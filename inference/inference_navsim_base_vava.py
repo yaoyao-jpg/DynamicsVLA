@@ -26,7 +26,7 @@ if emu3_path not in sys.path:
 from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig
 from emu3.mllm.modeling_emu3 import Emu3Base, Emu3BaseQuery
 from train_base import DataArguments
-from driving_datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset
+from driving_datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset, Emu3Driving_Navsim_2VDynA_Query_Dataset
 
 
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):
@@ -90,31 +90,6 @@ def main():
     action_low = torch.tensor(norm_cfg["norm_stats"]["libero"]["q01"]).to(device)
     action_high = torch.tensor(norm_cfg["norm_stats"]["libero"]["q99"]).to(device)
 
-    model = (
-        Emu3Base.from_pretrained(
-            CONFIG["emu_hub"],
-            torch_dtype=torch.bfloat16,
-            attn_implementation="sdpa",
-            trust_remote_code=True,
-        )
-        .to(device)
-        .eval()
-    )
-
-    GENERATION_CONFIG = GenerationConfig(
-        pad_token_id=model.config.pad_token_id,
-        bos_token_id=model.config.bos_token_id,
-        eos_token_id=151845, # <eoa> token
-        do_sample=False,
-    )
-
-    tokenizer = Emu3Tokenizer.from_pretrained(CONFIG["vq_hub"], model_max_length=1400, use_fast=False)
-    action_tokenizer = AutoProcessor.from_pretrained(
-        CONFIG["fast_tokenizer"], trust_remote_code=True
-    )
-
-    os.makedirs(CONFIG["output_dir"], exist_ok=True)
-
     # Build DataArguments and Dataset (matching training navsim_vava setup)
     data_args = DataArguments(
         data_path=CONFIG["train_meta_pkl"],
@@ -131,6 +106,43 @@ def main():
         num_latent_tokens=args.num_latent_tokens,
         use_fut_num=args.use_fut_num,
     )
+
+    if data_args.data_type == "navsim_2dyna_query":
+        model = (
+            Emu3BaseQuery.from_pretrained(
+                CONFIG["emu_hub"],
+                torch_dtype=torch.bfloat16,
+                attn_implementation="sdpa",
+                trust_remote_code=True,
+            )
+            .to(device)
+            .eval()
+        )
+    else:
+        model = (
+            Emu3Base.from_pretrained(
+                CONFIG["emu_hub"],
+                torch_dtype=torch.bfloat16,
+                attn_implementation="sdpa",
+                trust_remote_code=True,
+            )
+            .to(device)
+            .eval()
+        )
+
+    GENERATION_CONFIG = GenerationConfig(
+        pad_token_id=model.config.pad_token_id,
+        bos_token_id=model.config.bos_token_id,
+        eos_token_id=151845, # <eoa> token
+        do_sample=False,
+    )
+
+    tokenizer = Emu3Tokenizer.from_pretrained(CONFIG["vq_hub"], model_max_length=1400, use_fast=False)
+    action_tokenizer = AutoProcessor.from_pretrained(
+        CONFIG["fast_tokenizer"], trust_remote_code=True
+    )
+
+    os.makedirs(CONFIG["output_dir"], exist_ok=True)
 
     last_token_id = tokenizer.pad_token_id - 1
 
@@ -154,6 +166,8 @@ def main():
         dataset = Emu3Driving_Navsim_2VA_Query_Dataset(data_args, tokenizer=tokenizer)
     elif data_args.data_type == "navsim_2dyna":
         dataset = Emu3Driving_Navsim_2VDynA_Dataset(data_args, tokenizer=tokenizer)
+    elif data_args.data_type == "navsim_2dyna_query":
+        dataset = Emu3Driving_Navsim_2VDynA_Query_Dataset(data_args, tokenizer=tokenizer)
     else:
         raise NotImplementedError
 

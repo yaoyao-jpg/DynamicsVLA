@@ -70,9 +70,10 @@ class Emu3Tokenizer(PreTrainedTokenizer):
         eoi_token = "<|image end|>",
         eol_token = "<|extra_200|>",
         eof_token = "<|extra_201|>",
-        fut_token = "<|extra_195|>",
-        bod_token = "<|extra_196|>",
-        eod_token = "<|extra_197|>",
+        dyn_token = "<|extra_194|>", # new
+        fut_token = "<|extra_195|>", # new
+        bod_token = "<|extra_196|>", # new
+        eod_token = "<|extra_197|>", # new
         boa_token = "<|extra_198|>",
         eoa_token = "<|extra_199|>",
         **kwargs,
@@ -131,9 +132,10 @@ class Emu3Tokenizer(PreTrainedTokenizer):
         self.eol_token = eol_token
         self.eof_token = eof_token
         # custom boundary tokens (user-defined)
-        self.fut_token = fut_token
-        self.bod_token = bod_token
-        self.eod_token = eod_token
+        self.dyn_token = dyn_token # new
+        self.fut_token = fut_token # new
+        self.bod_token = bod_token # new
+        self.eod_token = eod_token # new
         self.boa_token = boa_token
         self.eoa_token = eoa_token
 

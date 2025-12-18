@@ -21,6 +21,8 @@
 # Adapted from https://github.com/huggingface/transformers/blob/52daf4ec768fb9ffe84a0c373834172a7c54aecc/src/transformers/models/llama/modeling_llama.py
 #
 """ PyTorch Emu3 model."""
+import os
+
 import math
 import warnings
 from dataclasses import asdict, dataclass, field
@@ -103,6 +105,19 @@ def _get_unpad_data(attention_mask):
         max_seqlen_in_batch,
     )
 
+def _check(name, t):
+    ok = torch.isfinite(t).all()
+    if not ok:
+        print(f"[NON-FINITE] {name}: dtype={t.dtype}, "
+              f"min={t.nan_to_num().min().item()}, max={t.nan_to_num().max().item()}")
+        # 打印前几个非有限位置，帮助你确认是不是集中在某些通道/样本
+        raise FloatingPointError(name)
+
+def stat(name, t):
+    fin = torch.isfinite(t)
+    print(f"[{name}] dtype={t.dtype} shape={tuple(t.shape)} "
+          f"finite={fin.all().item()} nonfinite={int((~fin).sum().item())} "
+          f"absmax={t.float().abs().max().item() if t.numel() else 0}")
 
 def _expand_mask(mask: torch.Tensor, dtype: torch.dtype, tgt_len: Optional[int] = None):
     warnings.warn(
@@ -432,7 +447,7 @@ class Emu3Attention(nn.Module):
                     "for auto-regressive decoding with k/v caching, please make sure to initialize the attention class "
                     "with a layer index."
                 )
-            kv_seq_len += past_key_value.get_usable_length(kv_seq_len, self.layer_idx)
+            kv_seq_len += past_key_value.get_seq_length()
         cos, sin = self.rotary_emb(value_states, seq_len=kv_seq_len)
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, position_ids)
 
@@ -536,7 +551,7 @@ class Emu3FlashAttention2(Emu3Attention):
 
         kv_seq_len = key_states.shape[-2]
         if past_key_value is not None:
-            kv_seq_len += past_key_value.get_usable_length(kv_seq_len, self.layer_idx)
+            kv_seq_len += past_key_value.get_seq_length()
         cos, sin = self.rotary_emb(value_states, seq_len=kv_seq_len)
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, position_ids)
 
@@ -1335,13 +1350,14 @@ class Emu3Model(Emu3PreTrainedModel):
                 #     action_window,
                 #     is_train=self.training,
                 # )
-                attention_mask = _prepare_4d_tailored_attention_mask_for_sdpa(
-                    attention_mask,
-                    (batch_size, seq_length),
-                    inputs_embeds,
-                    past_key_values_length,
-                    dynamic_window,
-                )
+                # attention_mask = _prepare_4d_tailored_attention_mask_for_sdpa(
+                #     attention_mask,
+                #     (batch_size, seq_length),
+                #     inputs_embeds,
+                #     past_key_values_length,
+                #     dynamic_window,
+                # )
+                raise NotImplementedError
             else:
                 attention_mask = _prepare_4d_causal_attention_mask_for_sdpa(
                     attention_mask,
@@ -2126,7 +2142,7 @@ class Emu3Base(Emu3PreTrainedModel, GenerationMixin):
                 shift_labels = shift_labels.view(-1).to(shift_logits.device)
                 loss = loss_fct(shift_logits, shift_labels)
 
-        elif not self.training:
+        else:
             logits = self.lm_head(hidden_states).float()
 
         # 后面返回的部分稍微兼容一下 logits = None 的情况
@@ -2224,7 +2240,7 @@ class Emu3Base(Emu3PreTrainedModel, GenerationMixin):
         return reordered_past
 
 
-class Emu3BaseQuery(Emu3PreTrainedModel):
+class Emu3BaseQuery(Emu3PreTrainedModel, GenerationMixin):
     _tied_weights_keys = ["lm_head.weight"]
 
     def __init__(self, config:Emu3Config):
@@ -2250,15 +2266,14 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
         self.fut_hidden_size = 1024
         self.fut_codebook_size = 32768
         self.fut_token_id = getattr(config, "fut_token_id", 151841)
+        self.dyn_token_id = getattr(config, "dyn_token_id", 151840)
         self.fut_proj = nn.Linear(config.hidden_size, self.fut_hidden_size)
 
         # Aux loss switches
-        self.use_bev_loss = False
+        self.use_bev_loss = True
         self.use_img_loss = False
         self.use_lat_loss = True
 
-        # 三个aux只能存在一个，并且必须存在一个
-        assert (self.use_bev_loss + self.use_img_loss + self.use_lat_loss) == 1, "Only one aux loss can be used"
 
         # Future-image auxiliary head (VQ code prediction)
         if self.use_img_loss:
@@ -2283,7 +2298,7 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             self.aux_bev_loss_weight = 0.5
 
             bev_mid_channels = 256
-            self.bev_h = 16
+            self.bev_h = 8
             self.bev_w = 16
             self.bev_num_classes = 7
             self.bev_mid_channels = bev_mid_channels
@@ -2291,17 +2306,17 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             # 1x1 projection: 1024 -> mid_channels
             self.bev_proj = nn.Conv2d(self.fut_hidden_size, bev_mid_channels, kernel_size=1, bias=False)
             self.bev_proj_bn = nn.GroupNorm(32, bev_mid_channels)
-            self.bev_proj_act = nn.ReLU(inplace=True)
+            self.bev_proj_act = nn.SiLU(inplace=True)
 
             # Conv blocks at different BEV scales
             def _make_block():
                 return nn.Sequential(
                     nn.Conv2d(bev_mid_channels, bev_mid_channels, kernel_size=3, padding=1, bias=False),
                     nn.GroupNorm(32, bev_mid_channels),
-                    nn.ReLU(inplace=True),
+                    nn.SiLU(inplace=True),
                 )
 
-            self.bev_block_16 = _make_block()         # 16x16
+            self.bev_block_16 = _make_block()         # 16x32
             self.bev_block_32_64 = _make_block()      # 32x64
             self.bev_block_64_128 = _make_block()     # 64x128
             self.bev_block_128_256 = _make_block()    # 128x256
@@ -2310,7 +2325,7 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             self.bev_cls = nn.Conv2d(bev_mid_channels, self.bev_num_classes, kernel_size=1)
 
         if self.use_lat_loss:
-            self.aux_lat_loss_weight = 1.0
+            self.aux_lat_loss_weight = 0.5
             self.lat_head = nn.Linear(config.hidden_size, 128, bias=False)
 
         self.post_init()
@@ -2354,42 +2369,6 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
         bod_id = 151842; eod_id = 151843; boa_id = 151844; eoa_id = 151845
-        dynamic_window, action_window = None, None
-
-        # 只在没有 cache 且有 input_ids 的情况下，从 input_ids 里抽 window
-        if past_key_values is None and input_ids is not None:
-            batch_size, seq_len = input_ids.shape
-            device = input_ids.device
-
-            dynamic_window = torch.zeros(batch_size, 2, dtype=torch.long, device=device)
-            action_window = torch.zeros(batch_size, 2, dtype=torch.long, device=device)
-
-            for b in range(batch_size):
-                row = input_ids[b]  # [seq_len]
-
-                bod_pos = (row == bod_id).nonzero(as_tuple=False).view(-1)  # [num_bod]
-                eod_pos = (row == eod_id).nonzero(as_tuple=False).view(-1)  # [num_eod]
-                boa_pos = (row == boa_id).nonzero(as_tuple=False).view(-1)  # [num_boa]
-                eoa_pos = (row == eoa_id).nonzero(as_tuple=False).view(-1)  # [num_eoa]
-                assert bod_pos.numel() == 1 and eod_pos.numel() == 1 and boa_pos.numel() == 2 and eoa_pos.numel() == 2
-
-                # -------- dynamic_window: 取第一个 <bod>/<eod> 段 --------
-                bod_pos = torch.sort(bod_pos[:1]).values   # 确保升序，取前一个
-                eod_pos = torch.sort(eod_pos[:1]).values
-                bod2 = int(bod_pos[0].item())  # 第一个 <bod> 位置
-                eod2 = int(eod_pos[0].item())  # 第一个 <eod> 位置
-                dynamic_window[b, 0] = bod2
-                dynamic_window[b, 1] = eod2 + 1
-
-                # -------- action_window: 取第二个 <boa>/<eoa> 段 --------
-                boa_pos = torch.sort(boa_pos[:2]).values
-                eoa_pos = torch.sort(eoa_pos[:2]).values
-                boa2 = int(boa_pos[1].item())  # 第二个 <boa>
-                eoa2 = int(eoa_pos[1].item())  # 第二个 <eoa>
-                action_window[b, 0] = boa2
-                action_window[b, 1] = eoa2 + 1
-
-        assert self.model._use_sdpa, "SDPA is not enabled in the base model"
 
         # Decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
@@ -2401,9 +2380,7 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
-            return_dict=return_dict,
-            dynamic_window = dynamic_window,
-            action_window = action_window,
+            return_dict=return_dict
         )
 
         hidden_states = outputs[0]
@@ -2472,12 +2449,16 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
         if (self.use_img_loss or self.use_bev_loss or self.use_lat_loss) and self.training:
             bsz, seq_len = input_ids.shape
             fut_mask = input_ids.eq(self.fut_token_id)  # [B, S]
-            assert fut_mask.any(), "No <fut> tokens found in input_ids"
+            dyn_mask = input_ids.eq(self.dyn_token_id)
+            assert fut_mask.any() and dyn_mask.any(), "No <fut> tokens found in input_ids"
             fut_counts = fut_mask.sum(dim=1)  # [B]
             n_fut = int(fut_counts[0].item())
+            dyn_counts = dyn_mask.sum(dim=1)  # [B]
+            n_dyn = int(dyn_counts[0].item())
 
             # 1) 取出 backbone 在 <fut> 位置的 hidden
             fut_hidden = hidden_states[fut_mask].view(bsz, n_fut, hidden_states.size(-1))  # [B, n, d_model]
+            dyn_hidden = hidden_states[dyn_mask].view(bsz, n_dyn, hidden_states.size(-1))  # [B, m, d_model]
 
             if self.use_img_loss:
                 # 2) 映射到 1024 维
@@ -2512,7 +2493,8 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
                 # 8) 过 `fut_dec_head` 得到 VQ code logits
                 fut_logits = self.fut_dec_head(query_out)  # [B, 576, 32768]
 
-                fut_logits_flat = fut_logits.reshape(-1, self.fut_codebook_size)
+                # 在 bf16 训练下，loss 用 fp32 计算更稳定
+                fut_logits_flat = fut_logits.float().reshape(-1, self.fut_codebook_size)
                 fut_targets_flat = fut_image_flat.reshape(-1).to(fut_logits_flat.device)
 
                 aux_loss_fct = CrossEntropyLoss()
@@ -2520,10 +2502,10 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
 
                 loss = loss + self.aux_img_loss_weight * aux_loss
 
-            elif self.use_bev_loss:
+            if self.use_bev_loss:
                 assert bev_image is not None, "bev_image must be provided when use_bev_loss is True"
 
-                # Project to 1024-dim
+                # Project to 1024-dim（使用 fp32 计算辅助头以避免 bf16 溢出）
                 fut_hidden_1024 = self.fut_proj(fut_hidden)  # [B, n, 1024]
                 B, N, C = fut_hidden_1024.shape
                 expected_tokens = self.bev_h * self.bev_w
@@ -2537,12 +2519,13 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
                 # 2) channel projection
                 x = self.bev_proj(x)
                 x = self.bev_proj_bn(x)
-                x = self.bev_proj_act(x)  # [B, mid, 16, 16]
+                x = self.bev_proj_act(x)  # [B, mid, 8, 16]
 
-                # # 3) 8x8 -> 16x16
-                x = self.bev_block_16(x) # [B, mid, 16, 16]
+                # 3) 8x16 -> 16x32
+                x = F.interpolate(x, size=(16, 32), mode="bilinear", align_corners=False) # [B, mid, 16, 32]
+                x = self.bev_block_16(x) # [B, mid, 16, 32]
 
-                # 4) 16x16 -> 32x64
+                # 4) 16x32 -> 32x64
                 x = F.interpolate(x, size=(32, 64), mode="bilinear", align_corners=False) # [B, mid, 32, 64]
                 x = self.bev_block_32_64(x) # [B, mid, 32, 64]
 
@@ -2565,10 +2548,10 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
                 else:
                     loss = loss + self.aux_bev_loss_weight * bev_loss
 
-            elif self.use_lat_loss:
+            if self.use_lat_loss:
                 assert fut_lat is not None, "fut_lat must be provided when use_lat_loss is True"
                 # 直接使用交叉熵loss
-                logits_for_loss = self.lat_head(fut_hidden).float()  # [B, n, 128]
+                logits_for_loss = self.lat_head(dyn_hidden).float()  # [B, n, 128]
                 loss_fct_lat = CrossEntropyLoss()
                 lat_loss = loss_fct_lat(
                     logits_for_loss.view(-1, 128),
@@ -2611,8 +2594,8 @@ class Emu3BaseQuery(Emu3PreTrainedModel):
         if past_key_values is not None:
             if isinstance(past_key_values, Cache):
                 cache_length = past_key_values.get_seq_length()
-                past_length = past_key_values.seen_tokens
-                max_cache_length = past_key_values.get_max_length()
+                past_length = cache_length
+                max_cache_length = None
             else:
                 cache_length = past_length = past_key_values[0][0].shape[2]
                 max_cache_length = None

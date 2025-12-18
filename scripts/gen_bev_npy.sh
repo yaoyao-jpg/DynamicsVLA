@@ -20,7 +20,7 @@ export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
 export PYTHONPATH=${CODE_DIR}/inference/navsim/navsim:$PYTHONPATH
 
 ${PYTHON_NAVSIM_PATH} inference/navsim/navsim/navsim/planning/script/run_pdm_score_for_BEV_npy.py \
-  train_test_split=navtrain \
+  train_test_split=navtest \
   experiment_name=GenBEV \
   agent=emu_vla_agent \
   agent.experiment_path=${CODE_PATH}/logs/${EXP_NAME}/json_output \

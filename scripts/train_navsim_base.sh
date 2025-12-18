@@ -5,8 +5,8 @@ RANK=0
 MASTER_ADDR=127.0.0.1
 MASTER_PORT=23501
 
-NGPUS=7
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6
+NGPUS=8
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
 use_l40=False
 
@@ -25,16 +25,16 @@ else
 fi
 
 
-DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_lat_4s.pkl"
+DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg.pkl"
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 
-use_fut_num=1
+use_fut_num=2
 
 num_latent_tokens=8
 dyna_latent_size=128
 
-EXP_NAME=train_navsim_base_2dyna_${use_fut_num}s_size_${dyna_latent_size}_num_${num_latent_tokens}_add_data_aug
-DATA_TYPE=navsim_2dyna
+EXP_NAME=train_navsim_base_2dyna_${use_fut_num}s_size_${dyna_latent_size}_num_${num_latent_tokens}_w_bev_reg_w_dual_query
+DATA_TYPE=navsim_2dyna_query
 
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
@@ -67,14 +67,14 @@ torchrun \
     --bf16 True \
     --tf32 True \
     --data_path ${DATAPATH} \
-    --max_steps 8000 \
+    --max_steps 4300 \
     --dataloader_num_workers 12 \
     --lr_scheduler_type cosine_with_min_lr \
     --warmup_steps 100 \
     --per_device_train_batch_size 6 \
     --frames 1 \
     --action_frames 8 \
-    --max_position_embeddings 1450 \
+    --max_position_embeddings 1500 \
     --seed 42 \
     --logging_steps 10 \
     --gradient_checkpointing True \
@@ -101,7 +101,7 @@ torchrun \
        inference/inference_navsim_base_vava.py \
        --emu_hub logs/${EXP_NAME} \
        --output_dir logs/${EXP_NAME}/json_output \
-       --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_lat_4s.pkl \
+       --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg.pkl \
        --data_type ${DATA_TYPE} \
        --num_latent_tokens ${num_latent_tokens} \
        --use_fut_num ${use_fut_num} \

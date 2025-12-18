@@ -22,11 +22,61 @@ sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig
 from emu3.mllm.modeling_emu3 import Emu3Base, Emu3BaseQuery
 from transformers import AutoModel, Trainer
+from transformers import TrainerCallback
 
 from driving_datasets import (Emu3DrivingDataset, Emu3Driving_Navsim_2VA_Dataset, Emu3DrivingNuplan6VDynADataset,
-                              Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset, Emu3Driving_Navsim_2VDynA_interleave_Dataset)
+                              Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset,
+                              Emu3Driving_Navsim_2VDynA_interleave_Dataset, Emu3Driving_Navsim_2VDynA_Query_Dataset)
 from torch.utils.data import WeightedRandomSampler, DataLoader
 
+import deepspeed
+import torch.distributed as dist
+import torch
+
+@torch.no_grad()
+def _reinit_module_rank0_then_sync(model, module):
+    params = [p for p in module.parameters(recurse=True) if p is not None]
+    if not params:
+        return
+
+    # 兼容 ZeRO-3 已经分片/或尚未分片两种情况：统一用 GatheredParameters
+    with deepspeed.zero.GatheredParameters(params, modifier_rank=0):
+        if (not dist.is_initialized()) or dist.get_rank() == 0:
+            module.apply(model._init_weights)
+
+    # GatheredParameters 在 ZeRO-3 下是 collective；这里额外 barrier 只是防止后续立刻读写
+    if dist.is_initialized():
+        dist.barrier()
+
+@torch.no_grad()
+def reinit_bev_head_before_engine(model):
+    targets = [
+        model.fut_proj,
+        model.bev_proj, model.bev_proj_bn,
+        model.bev_block_16, model.bev_block_32_64, model.bev_block_64_128,
+        model.bev_block_128_256,
+        model.bev_cls,
+        model.lat_head,
+    ]
+    for m in targets:
+        _reinit_module_rank0_then_sync(model, m)
+
+def assert_finite_params(model):
+    bad = []
+    for n, p in model.named_parameters():
+        if p is not None and (not torch.isfinite(p).all()):
+            bad.append(n)
+    if bad:
+        raise RuntimeError("Non-finite params:\n" + "\n".join(bad[:50]))
+
+class ReinitBEVHeadCallback(TrainerCallback):
+    def on_init_end(self, args, state, control, **kwargs):
+        m = kwargs["model"]
+        real = getattr(m, "module", m)
+
+        reinit_bev_head_before_engine(real)
+        assert_finite_params(real)
+        return control
 
 @dataclass
 class ModelArguments:
@@ -92,13 +142,15 @@ def load_model(data_args, model_args, model_config, training_args):
     """
     Load model based on whether to train from scratch or fine-tune from a pre-trained model.
     """
-    # if data_args.data_type == "nuplan_6vda":
-    #     return Emu3BasePretain.from_pretrained(
-    #         model_args.model_name_or_path,
-    #         config=model_config,
-    #         attn_implementation="flash_attention_2" if training_args.attn_type == "fa2" else "sdpa",
-    #         torch_dtype=torch.bfloat16,
-    #     )
+    if data_args.data_type == "navsim_2dyna_query":
+        model = Emu3BaseQuery.from_pretrained(
+            model_args.model_name_or_path,
+            config=model_config,
+            attn_implementation="flash_attention_2" if training_args.attn_type == "fa2" else "sdpa",
+            torch_dtype=torch.bfloat16,
+        )
+        return model
+
     return Emu3Base.from_pretrained(
         model_args.model_name_or_path,
         config=model_config,
@@ -126,6 +178,10 @@ def get_dataset_split(data_args, tokenizer):
         return split["train"], split["test"]
     elif data_args.data_type == "navsim_2dyna_interleave":
         full_dataset = Emu3Driving_Navsim_2VDynA_interleave_Dataset(data_args, tokenizer=tokenizer)
+        split = full_dataset.train_test_split(test_size=0.01, seed=42)
+        return split["train"], split["test"]
+    elif data_args.data_type == "navsim_2dyna_query":
+        full_dataset = Emu3Driving_Navsim_2VDynA_Query_Dataset(data_args, tokenizer=tokenizer)
         split = full_dataset.train_test_split(test_size=0.01, seed=42)
         return split["train"], split["test"]
     else:
@@ -176,6 +232,7 @@ def train():
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         tokenizer=tokenizer,
+        callbacks=[ReinitBEVHeadCallback()],
     )
 
     # Check if resuming from checkpoint

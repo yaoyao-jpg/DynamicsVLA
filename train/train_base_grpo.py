@@ -1,4 +1,5 @@
 import warnings
+from types import MethodType
 
 warnings.filterwarnings("ignore")
 
@@ -15,7 +16,7 @@ import torch
 from transformers import HfArgumentParser, AutoProcessor
 from trl import GRPOTrainer, GRPOConfig
 
-from driving_datasets import Emu3Driving_Navsim_2VA_GRPO_Dataset
+from driving_datasets import Emu3Driving_Navsim_2VA_GRPO_Dataset, Emu3Driving_Navsim_2VA_Dataset
 
 import sys
 
@@ -26,6 +27,7 @@ sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 
 from emu3.mllm import Emu3Tokenizer, Emu3Base, Emu3MoEConfig
 from emu3.mllm.modeling_emu3 import Emu3AutoRegressive_GRPO, ActionIDConstraintLogitsProcessor
+from transformers.generation.logits_process import LogitsProcessorList
 
 from inference.navsim.navsim.navsim.common.dataclasses import Trajectory
 from inference.navsim.navsim.navsim.common.dataloader import MetricCacheLoader
@@ -78,7 +80,6 @@ class DataArguments:
     cur_frame_idx: int = field(default=3)
     data_type: str = field(default="navsim_vava")
     pre_action_frames: int = field(default=3)
-    seed: int = field(default=42)
     # GRPO-specific extras
     norm_stats_path: Optional[str] = field(default=None)
     norm_stats_domain: str = field(default="libero")
@@ -95,9 +96,40 @@ class TrainingArguments(GRPOConfig):
     attn_type: Optional[str] = field(default="fa2")
     image_area: Optional[int] = field(default=None)
     max_position_embeddings: Optional[int] = field(default=None)
+    max_prompt_length: int | None = field(
+        default=1600,
+        metadata={
+            "help": "Maximum length of the prompt. If the prompt is longer than this value, it will be truncated left."
+        },
+    )
     from_scratch: bool = field(default=False)
-    dataloader_num_workers: Optional[int] = field(default=12)
+    dataloader_num_workers: Optional[int] = field(default=0)
     max_completion_length: Optional[int] = field(default=15)
+    temperature: float = field(
+        default=1.0,
+        metadata={"help": "Temperature for sampling. The higher the temperature, the more random the completions."},
+    )
+    top_p: float = field(
+        default=1.0,
+        metadata={
+            "help": "Float that controls the cumulative probability of the top tokens to consider. Must be in (0, 1]. "
+            "Set to 1.0 to consider all tokens."
+        },
+    )
+    top_k: int | None = field(
+        default=None,
+        metadata={
+            "help": "Number of highest probability vocabulary tokens to keep for top-k-filtering. If `None`, "
+            "top-k-filtering is disabled and all tokens are considered."
+        },
+    )
+    min_p: float | None = field(
+        default=None,
+        metadata={
+            "help": "Minimum token probability, which will be scaled by the probability of the most likely token. It "
+            "must be a value between 0.0 and 1.0. Typical values are in the 0.01-0.2 range."
+        },
+    )
 
 
 def update_configs(model_config, args, fields):
@@ -151,6 +183,36 @@ class NavsimPDMReward:
         self.scorer = PDMScorer(sampling, PDMScorerConfig())
         self.cache_dict = {}
 
+    @staticmethod
+    def _relative_to_absolute_se2(rel_traj: torch.Tensor) -> torch.Tensor:
+        """
+        Convert relative SE2 trajectories to absolute coordinates per sample.
+        rel_traj: [N, H, 3] with (dx, dy, dyaw) in local frame of previous timestep
+        returns: [N, H, 3] absolute (x, y, yaw) with initial pose (0,0,0)
+        """
+        if rel_traj.numel() == 0:
+            return rel_traj
+        N, H, D = rel_traj.shape
+        assert D == 3, "Expected action_dim=3 for SE2 trajectory"
+        abs_traj = torch.zeros_like(rel_traj)
+        for i in range(N):
+            x = 0.0
+            y = 0.0
+            yaw = 0.0
+            for t in range(H):
+                dx, dy, dyaw = rel_traj[i, t]
+                cos_y = torch.cos(torch.tensor(yaw, dtype=rel_traj.dtype, device=rel_traj.device))
+                sin_y = torch.sin(torch.tensor(yaw, dtype=rel_traj.dtype, device=rel_traj.device))
+                gdx = cos_y * dx - sin_y * dy
+                gdy = sin_y * dx + cos_y * dy
+                x = x + float(gdx)
+                y = y + float(gdy)
+                yaw = float(((yaw + float(dyaw)) + 3.141592653589793) % (2 * 3.141592653589793) - 3.141592653589793)
+                abs_traj[i, t, 0] = x
+                abs_traj[i, t, 1] = y
+                abs_traj[i, t, 2] = yaw
+        return abs_traj
+
     def _decode_completion(self, ids: List[int]) -> Optional[torch.Tensor]:
         if ids is None or len(ids) == 0:
             return None
@@ -168,7 +230,6 @@ class NavsimPDMReward:
             return None
 
         fast_ids = [int(self.last_vocab_idx - t) for t in action_band]
-        import pdb;pdb.set_trace()
         decoded = self.action_proc.decode(
             [fast_ids],
             time_horizon=self.action_frames,
@@ -176,8 +237,7 @@ class NavsimPDMReward:
         )
         traj_norm = torch.tensor(decoded, dtype=torch.float32)
         traj_world = 0.5 * (traj_norm + 1.0) * (self.action_high - self.action_low) + self.action_low
-        traj_world = Emu3AutoRegressive_GRPO._relative_to_absolute_se2(traj_world)
-        import pdb;pdb.set_trace()
+        traj_world = self._relative_to_absolute_se2(traj_world)
         return traj_world
 
     def _load_cache(self, token_hex: str):
@@ -193,11 +253,11 @@ class NavsimPDMReward:
 
     def __call__(self, prompts, completions, completion_ids, token, **kwargs):
         rewards = []
-        import pdb;pdb.set_trace()
         for ids, tok in zip(completion_ids, token):
             traj_world = self._decode_completion(ids)
             if traj_world is None:
-                raise ValueError("traj world is None.")
+                rewards.append(0.0)
+                continue
             cache = self._load_cache(tok)
             if cache is None:
                 raise ValueError(f"{tok} is None in metric cache.")
@@ -211,13 +271,12 @@ class NavsimPDMReward:
                 scorer=self.scorer,
             )
             rewards.append(float(asdict(pdm_result)["score"]))
-        import pdb;pdb.set_trace()
         return rewards
 
 
 def get_dataset_split(data_args, tokenizer):
     full_dataset = Emu3Driving_Navsim_2VA_GRPO_Dataset(data_args, tokenizer=tokenizer)
-    split = full_dataset.train_test_split(test_size=0.01, seed=data_args.seed)
+    split = full_dataset.train_test_split(test_size=0.01, seed=42)
     return split["train"], split["test"]
 
 
@@ -247,6 +306,9 @@ def train():
         padding_side="left",
         use_fast=False,
     )
+    # 让后续 tokenizer(...) 默认不再返回 token_type_ids
+    if hasattr(tokenizer, "model_input_names") and "token_type_ids" in tokenizer.model_input_names:
+        tokenizer.model_input_names.remove("token_type_ids")
 
     model = Emu3Base.from_pretrained(
         model_args.model_name_or_path,
@@ -285,21 +347,37 @@ def train():
         max_action_tokens=data_args.max_action_tokens,
     )
 
+    # TRL 需要 __name__
+    reward_fn.__name__ = reward_fn.__class__.__name__
+
     # generation configs: ensure action rollout stops at <eoa>
-    gen_kwargs = training_args.generation_kwargs or {}
+    gen_kwargs = {"do_sample":True}
     gen_kwargs.setdefault("eos_token_id", eoa_id)
     gen_kwargs.setdefault("pad_token_id", tokenizer.pad_token_id)
-    gen_kwargs.setdefault("do_sample", True)
-    # Constrain logits to FAST action band + <eoa>
-    gen_kwargs.setdefault("logits_processor", [ActionIDConstraintLogitsProcessor(allowed_ids)])
+    # gen_kwargs.setdefault("do_sample", True)
     training_args.generation_kwargs = gen_kwargs
+
+    def _generate_with_action_constraint(self, *args, logits_processor=None, **kwargs):
+        # 兼容用户传入 / TRL 未来可能传入 logits_processor
+        lp = LogitsProcessorList()
+        if logits_processor is not None:
+            # logits_processor 可能是 list 或 LogitsProcessorList
+            lp = LogitsProcessorList(list(logits_processor))
+
+        lp.append(ActionIDConstraintLogitsProcessor(allowed_ids))
+        return type(self).generate(self, *args, logits_processor=lp, **kwargs)
+
+    # 绑定到当前 model 实例
+    model.generate = MethodType(_generate_with_action_constraint, model)
+
     training_args.max_completion_length = data_args.max_action_tokens
     if training_args.max_prompt_length is None:
         training_args.max_prompt_length = training_args.max_position_embeddings or tokenizer.model_max_length
 
+
     trainer = GRPOTrainer(
         model=model,
-        reward_funcs=reward_fn,
+        reward_funcs=[reward_fn],
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,

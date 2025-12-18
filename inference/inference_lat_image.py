@@ -6,6 +6,8 @@ from typing import Optional
 import numpy as np
 import torch
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
+
 from skimage.metrics import peak_signal_noise_ratio as psnr
 from skimage.metrics import structural_similarity as ssim
 from tqdm.auto import tqdm
@@ -18,7 +20,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(CURRENT_DIR))
 sys.path.append(os.path.join(REPO_ROOT, "reference", "Emu3"))
 sys.path.append(REPO_ROOT)
 
-from emu3.mllm import Emu3Tokenizer  # noqa: E402
+from emu3.mllm import Emu3Tokenizer, Emu3Config  # noqa: E402
 from emu3.mllm.modeling_emu3 import Emu3LatentActionTokenizer_raw_image_based  # noqa: E402
 from train.driving_datasets import Emu3Driving_LatentActionTokenizer_raw_image_Dataset  # noqa: E402
 from types import SimpleNamespace
@@ -192,47 +194,72 @@ def visualize_bev(bev_t: np.ndarray, bev_t1_gt: np.ndarray, bev_t1_pred: np.ndar
     cmap = plt.matplotlib.colors.ListedColormap(palette[:num_classes])
     norm = plt.matplotlib.colors.BoundaryNorm(boundaries=list(range(num_classes + 1)), ncolors=num_classes)
 
-    # Flip vertically for display
+    # 先上下翻转
     bev_t = np.flipud(bev_t)
     bev_t1_gt = np.flipud(bev_t1_gt)
     bev_t1_pred = np.flipud(bev_t1_pred)
     bev_t1_forced = np.flipud(bev_t1_forced) if bev_t1_forced is not None else None
 
+    # 再左右翻转
+    bev_t = np.fliplr(bev_t)
+    bev_t1_gt = np.fliplr(bev_t1_gt)
+    bev_t1_pred = np.fliplr(bev_t1_pred)
+    bev_t1_forced = np.fliplr(bev_t1_forced) if bev_t1_forced is not None else None
+
     fig, axes = plt.subplots(2, 2, figsize=(12, 8))
     fig.subplots_adjust(left=0.02, right=0.98, top=0.98, bottom=0.10, wspace=0.03, hspace=0.08)
 
     if bev_t1_forced is None:
-        axes[0, 0].imshow(bev_t, cmap=cmap, norm=norm, vmin=0, vmax=num_classes - 1)
+        axes[0, 0].imshow(bev_t, cmap=cmap, norm=norm)
         axes[0, 0].set_title("BEV_t", pad=2)
         axes[0, 0].axis('off')
 
-        axes[0, 1].imshow(bev_t1_gt, cmap=cmap, norm=norm, vmin=0, vmax=num_classes - 1)
+        axes[0, 1].imshow(bev_t1_gt, cmap=cmap, norm=norm)
         axes[0, 1].set_title("BEV_{t+1} (GT)", pad=2)
         axes[0, 1].axis('off')
 
-        axes[1, 0].imshow(bev_t, cmap=cmap, norm=norm, vmin=0, vmax=num_classes - 1)
+        axes[1, 0].imshow(bev_t, cmap=cmap, norm=norm)
         axes[1, 0].set_title("BEV_t", pad=2)
         axes[1, 0].axis('off')
 
-        axes[1, 1].imshow(bev_t1_pred, cmap=cmap, norm=norm, vmin=0, vmax=num_classes - 1)
+        axes[1, 1].imshow(bev_t1_pred, cmap=cmap, norm=norm)
         axes[1, 1].set_title("BEV_{t+1} (Inference)", pad=2)
         axes[1, 1].axis('off')
     else:
-        axes[0, 0].imshow(bev_t, cmap=cmap, norm=norm, vmin=0, vmax=num_classes - 1)
+        axes[0, 0].imshow(bev_t, cmap=cmap, norm=norm)
         axes[0, 0].set_title("BEV_t", pad=2)
         axes[0, 0].axis('off')
 
-        axes[1, 0].imshow(bev_t1_gt, cmap=cmap, norm=norm, vmin=0, vmax=num_classes - 1)
+        axes[1, 0].imshow(bev_t1_gt, cmap=cmap, norm=norm)
         axes[1, 0].set_title("BEV_{t+1} (GT)", pad=2)
         axes[1, 0].axis('off')
 
-        axes[0, 1].imshow(bev_t1_pred, cmap=cmap, norm=norm, vmin=0, vmax=num_classes - 1)
+        axes[0, 1].imshow(bev_t1_pred, cmap=cmap, norm=norm)
         axes[0, 1].set_title("BEV_{t+1} (Inference)", pad=2)
         axes[0, 1].axis('off')
 
-        axes[1, 1].imshow(bev_t1_forced, cmap=cmap, norm=norm, vmin=0, vmax=num_classes - 1)
+        axes[1, 1].imshow(bev_t1_forced, cmap=cmap, norm=norm)
         axes[1, 1].set_title("BEV_{t+1} (Forced VQ)", pad=2)
         axes[1, 1].axis('off')
+
+    def add_bottom_center_marker(ax, width=0.14, height=0.02, y=-0.04):
+        """
+        在每个子图下方正中间画一个小矩形（axes 坐标系）。
+        width/height/y 都是相对于子图宽高的比例。
+        """
+        x = 0.5 - width / 2.0
+        rect = Rectangle(
+            (x, y), width, height,
+            transform=ax.transAxes,
+            clip_on=False,
+            facecolor='crimson',
+            edgecolor='none'
+        )
+        ax.add_patch(rect)
+
+    # 在四个 BEV 子图下面各画一个小矩形
+    for ax in axes.ravel():
+        add_bottom_center_marker(ax, width=0.05, height=0.02, y=-0.00)
 
     pred_str = ", ".join(str(int(c)) for c in pred_codes)
     if forced_codes is not None:
@@ -287,7 +314,7 @@ def main():
     parser.add_argument("--model_dir", type=str, required=True, help="Path to the trained model directory")
     parser.add_argument("--test_data_pkl", type=str, required=True, help="Pickle file for test dataset")
     parser.add_argument("--output_dir", type=str, required=True, help="Output directory for visualizations")
-    parser.add_argument("--device", type=str, default="cuda:7")
+    parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--cur_idx", type=int, default=3)
     parser.add_argument("--split_by_direction", action="store_true", help="Save into left/straight/right subfolders")
     parser.add_argument("--thresh", type=float, default=0.3, help="Threshold for left/right split on y_13")
@@ -295,6 +322,7 @@ def main():
     parser.add_argument("--force_vq_codes", type=str, default=None, help="Comma-separated list of VQ indices (length == num_latent_tokens) to force in decoding")
     parser.add_argument("--test_performance", action="store_true", help="If set, compute PSNR/SSIM over dataset instead of saving images")
     parser.add_argument("--use_bev", action="store_true", help="Enable BEV inputs/outputs for aux BEV visualization")
+    parser.add_argument("--bev_model_config_path", type=str, default=None, help="Path to BEV model config (for aux BEV visualization)")
     parser.add_argument("--bev_root", type=str, default=None, help="Root directory containing BEV .npy files")
     parser.add_argument("--bev_future_offset", type=int, default=2, help="Future offset for BEV target frame")
     parser.add_argument("--bev_num_classes", type=int, default=7, help="Number of BEV classes")
@@ -304,9 +332,10 @@ def main():
 
     # Load tokenizer (just to satisfy dataset constructor)
     tok = Emu3Tokenizer.from_pretrained(args.model_dir, use_fast=False)
+    bev_model_config = Emu3Config.from_pretrained(args.bev_model_config_path)
 
     # Load model
-    model = Emu3LatentActionTokenizer_raw_image_based.from_pretrained(args.model_dir)
+    model = Emu3LatentActionTokenizer_raw_image_based.from_pretrained(args.model_dir, is_eval=True, bev_aux_config=bev_model_config)
     model.to(device).eval()
 
     # Dataset/loader
