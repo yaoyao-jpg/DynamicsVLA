@@ -27,6 +27,11 @@ NORM_STATS_PATH="${CODE_DIR}/configs/normalizer_navsim_trainval/norm_stats.json"
 EXP_NAME=train_navsim_base_grpo_debug
 DATA_TYPE=navsim_vava
 
+use_fut_num=2
+num_latent_tokens=8
+dyna_latent_size=128
+
+
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
 export PYTHONPATH=${CODE_DIR}/inference/navsim/navsim:$PYTHONPATH
@@ -60,22 +65,42 @@ torchrun \
     --data_path ${DATAPATH} \
     --norm_stats_path ${NORM_STATS_PATH} \
     --metric_cache_root ${METRIC_CACHE_ROOT} \
-    --max_steps 3000 \
+    --max_steps 9000 \
     --dataloader_num_workers 0 \
     --lr_scheduler_type cosine_with_min_lr \
-    --warmup_steps 200 \
-    --per_device_train_batch_size 4 \
+    --warmup_steps 500 \
+    --per_device_train_batch_size 6 \
     --frames 1 \
     --action_frames 8 \
     --max_position_embeddings 1450 \
-    --logging_steps 5 \
+    --logging_steps 10 \
     --gradient_checkpointing True \
-    --gradient_accumulation_steps 3 \
+    --gradient_accumulation_steps 2 \
     --save_strategy no \
     --report_to tensorboard \
-    --num_generations 8 \
+    --num_generations 4 \
     --max_completion_length 15 \
-    --beta 0.04 \
+    --beta 0.01 \
     --use_vllm False
 
-# Add deepspeed or other flags manually if needed for further testing.
+# inference
+torchrun --nproc_per_node=${NGPUS} \
+     --master_port=${MASTER_PORT} \
+     --master_addr=${MASTER_ADDR} \
+     inference/inference_navsim_base_vava.py \
+     --emu_hub logs/${EXP_NAME} \
+     --output_dir logs/${EXP_NAME}/json_output \
+     --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg.pkl \
+     --data_type ${DATA_TYPE} \
+     --num_latent_tokens ${num_latent_tokens} \
+     --use_fut_num ${use_fut_num} \
+     --dyna_latent_size ${dyna_latent_size} \
+
+
+ # NAVSIM metric
+/mnt/vdb1/yingyan.li/anaconda3/envs/navsim/bin/python inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
+   train_test_split=navtest \
+   agent=emu_vla_agent \
+   agent.experiment_path=${CODE_DIR}/logs/${EXP_NAME}/json_output \
+   experiment_name=${EXP_NAME} \
+   metric_cache_path=/mnt/vdb1/yingyan.li/navsim/cache/test_cache/metric_cache

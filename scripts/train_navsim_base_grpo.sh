@@ -27,10 +27,6 @@ NORM_STATS_PATH="${CODE_DIR}/configs/normalizer_navsim_trainval/norm_stats.json"
 EXP_NAME=train_navsim_base_grpo
 DATA_TYPE=navsim_vava
 
-# vLLM server endpoints
-VLLM_SERVER_HOST=0.0.0.0
-VLLM_SERVER_PORT=8000
-
 export PYTHONPATH=$(pwd)
 export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
 export PYTHONPATH=${CODE_DIR}/inference/navsim/navsim:$PYTHONPATH
@@ -51,13 +47,13 @@ torchrun \
     --use_previous_actions True \
     --deepspeed scripts/sft/zero3.json \
     --output_dir logs/${EXP_NAME} \
-    --learning_rate 8e-5 \
+    --learning_rate 5e-6 \
     --null_prompt_prob 0.15 \
     --weight_decay 0.1 \
-    --min_learning_rate 1e-6 \
+    --min_learning_rate 1e-8 \
     --max_grad_norm 5.0 \
     --adam_beta1 0.9 \
-    --adam_beta2 0.95 \
+    --adam_beta2 0.999 \
     --adam_epsilon 1e-6 \
     --bf16 True \
     --tf32 True \
@@ -68,7 +64,7 @@ torchrun \
     --dataloader_num_workers 12 \
     --lr_scheduler_type cosine_with_min_lr \
     --warmup_steps 100 \
-    --per_device_train_batch_size 6 \
+    --per_device_train_batch_size 4 \
     --frames 1 \
     --action_frames 8 \
     --max_position_embeddings 1450 \
@@ -80,12 +76,10 @@ torchrun \
     --report_to tensorboard \
     --num_generations 8 \
     --max_completion_length 15 \
-#    --use_vllm True \
-#    --vllm_mode server \
-#    --vllm_server_host ${VLLM_SERVER_HOST} \
-#    --vllm_server_port ${VLLM_SERVER_PORT} \
-#    --vllm_server_timeout 240 \
-#    --scale_rewards group
-
-# Set VLLM_SERVER_BASE_URL instead of host/port to override:
-# export VLLM_SERVER_BASE_URL="http://localhost:8000"
+    --beta 0.04 \
+    --use_vllm True \
+    --vllm_mode colocate \
+    --vllm_gpu_memory_utilization 0.3 \
+    --vllm_tensor_parallel_size 1 \
+    --vllm_enable_sleep_mode True \
+    --scale_rewards group
