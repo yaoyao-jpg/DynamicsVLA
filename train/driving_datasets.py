@@ -1271,6 +1271,149 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
         return sample
 
 
+class Emu3Driving_LatentActionTokenizer_raw_image_bench2drive_Dataset(Emu3SFTDataset):
+    """
+    Dataset for training a Latent Action VQ-VAE tokenizer on bench2drive data.
+    - Uses CAM_FRONT raw images for current and future frames
+    - Future frame is frame_idx + 5 within the same scene
+    - Image pipeline: 1600x900 -> resize(0.4) -> 640x360 -> crop(0,40,640,360)
+      -> 640x320 -> resize to 640x640 -> normalize to [-1, 1]
+    - abs_fut_action is computed from ego_translation/yaw deltas
+    """
+
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer", is_train: bool = True):
+        original_random = getattr(args, "random_frame_sampling", True)
+        if not original_random:
+            args.random_frame_sampling = True
+        super().__init__(args, tokenizer=tokenizer)
+        if not original_random:
+            args.random_frame_sampling = original_random
+            with open(args.data_path, "rb") as f:
+                self.data = pickle.load(f)
+
+        self.cur_idx = getattr(args, "cur_frame_idx", 0)
+        self.future_offset = int(getattr(args, "future_offset", 5))
+        self.image_root = getattr(
+            args,
+            "b2d_image_root",
+            "/mnt/nvme0n1p1/shuyao.shang/VLA_Emu_Huawei/b2d_data/data/bench2drive",
+        )
+        self.scene_repeat = int(getattr(args, "scene_repeat", 100))
+        self.rng = random.Random(getattr(args, "seed", 42))
+        self.min_frame_idx = int(getattr(args, "min_frame_idx", 20))
+
+        self.is_train = is_train
+        self.random_pair_sampling = bool(is_train)
+
+        self.scene_frames = {}
+        for entry in self.data:
+            folder = entry.get("folder")
+            frame_idx = entry.get("frame_idx")
+            if folder is None or frame_idx is None:
+                raise ValueError("Invalid bench2drive entry (missing folder/frame_idx).")
+            frame_map = self.scene_frames.setdefault(folder, {})
+            frame_map[int(frame_idx)] = entry
+
+        self.scene_valid_frames = {}
+        for folder, frame_map in self.scene_frames.items():
+            valid = [
+                idx for idx in frame_map.keys()
+                if idx >= self.min_frame_idx and (idx + self.future_offset) in frame_map
+            ]
+            if valid:
+                self.scene_valid_frames[folder] = sorted(valid)
+
+        self.scene_names = sorted(self.scene_valid_frames.keys())
+        if not self.scene_names:
+            raise ValueError("No valid bench2drive scenes found (need frame_idx + future_offset).")
+
+    def train_test_split(self, test_size=0.01, seed=42):
+        total_size = len(self.scene_names)
+        all_indices = np.arange(total_size)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(all_indices)
+
+        split = int(total_size * (1 - test_size))
+        train_indices = all_indices[:split]
+        val_indices = all_indices[split:]
+
+        train_set = copy.copy(self)
+        val_set = copy.copy(self)
+
+        train_set.scene_names = [self.scene_names[i] for i in train_indices]
+        val_set.scene_names = [self.scene_names[i] for i in val_indices]
+
+        train_set.is_train = True
+        val_set.is_train = False
+
+        train_set.random_pair_sampling = True
+        val_set.random_pair_sampling = False
+
+        return {"train": train_set, "test": val_set}
+
+    def _resolve_image_path(self, data_path: str) -> str:
+        if osp.isabs(data_path):
+            return data_path
+        return osp.join(self.image_root, data_path)
+
+    def _get_front_image_path(self, entry: dict) -> str:
+        sensors = entry.get("sensors", {})
+        cam = sensors.get("CAM_FRONT", None)
+        if cam is None or "data_path" not in cam:
+            raise KeyError("CAM_FRONT data_path missing in bench2drive entry.")
+        return self._resolve_image_path(cam["data_path"])
+
+    def load_raw_image_tensor(self, img_path: str) -> torch.Tensor:
+        img = Image.open(img_path).convert("RGB")
+        img = img.resize((640, 360), resample=Image.BILINEAR)
+        img = img.crop((0, 40, 640, 360))
+        img = img.resize((640, 640), resample=Image.BILINEAR)
+        arr = np.asarray(img, dtype=np.uint8)
+        ten = torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0
+        ten = (ten - 0.5) / 0.5
+        return ten
+
+    def _compute_abs_action(self, cur_entry: dict, fut_entry: dict) -> np.ndarray:
+        cur_t = np.array(cur_entry["ego_translation"], dtype=np.float32)
+        fut_t = np.array(fut_entry["ego_translation"], dtype=np.float32)
+        dx, dy = (fut_t[:2] - cur_t[:2]).tolist()
+        dyaw = float(fut_entry["ego_yaw"] - cur_entry["ego_yaw"])
+        return np.array([dx, dy, dyaw], dtype=np.float32)
+
+    def __len__(self):
+        return len(self.scene_names) * self.scene_repeat
+
+    def __getitem__(self, index: int):
+        if not self.scene_names:
+            raise IndexError("No valid scenes available for bench2drive sampling.")
+
+        scene_name = self.scene_names[index % len(self.scene_names)]
+        valid_frames = self.scene_valid_frames[scene_name]
+        if self.random_pair_sampling:
+            cur_frame_idx = valid_frames[self.rng.randrange(len(valid_frames))]
+        else:
+            cur_pos = min(self.cur_idx, len(valid_frames) - 1)
+            cur_frame_idx = valid_frames[cur_pos]
+
+        cur_entry = self.scene_frames[scene_name][cur_frame_idx]
+        fut_entry = self.scene_frames[scene_name][cur_frame_idx + self.future_offset]
+
+        img_cur_raw = self.load_raw_image_tensor(self._get_front_image_path(cur_entry))
+        img_fut_raw = self.load_raw_image_tensor(self._get_front_image_path(fut_entry))
+
+        abs_fut_action = self._compute_abs_action(cur_entry, fut_entry)
+
+        sample = {
+            "input_ids": torch.tensor([0]),
+            "img_cur_raw": img_cur_raw,
+            "img_fut_raw": img_fut_raw,
+            "fut_action": torch.tensor(abs_fut_action, dtype=torch.float32),
+            "abs_fut_action": torch.tensor(abs_fut_action, dtype=torch.float32)
+        }
+
+        return sample
+
+
 class Emu3Driving_LatentActionTokenizer_raw_video_Dataset(Emu3Driving_LatentActionTokenizer_raw_image_Dataset):
     """
     Video variant for latent action tokenizer pretraining.
@@ -2325,7 +2468,6 @@ class Emu3Driving_Navsim_2VA_GRPO_Dataset(Emu3Driving_Navsim_2VA_Dataset):
             "bin_token": bin_token,
             "prompt_ids": prompt_ids,  # 可选：便于你对齐检查
         }
-
 
 
 class Emu3Driving_Navsim_2VDynA_Dataset_pre(Emu3Driving_Navsim_2VA_Dataset):

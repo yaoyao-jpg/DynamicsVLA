@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+
+WORLD_SIZE=1
+RANK=0
+MASTER_ADDR=127.0.0.1
+MASTER_PORT=23457
+
+# Set GPU
+NGPUS=1
+export CUDA_VISIBLE_DEVICES=0
+
+CODE_DIR='/mnt/nvme0n1p1/shuyao.shang/VLA_Emu_Huawei'
+B2D_ROOT='/mnt/nvme0n1p1/shuyao.shang/VLA_Emu_Huawei/b2d_data/data/bench2drive'
+DATAPATH='/mnt/nvme0n1p1/shuyao.shang/VLA_Emu_Huawei/b2d_data/data/infos/b2d_infos_train.pkl'
+EXP_NAME=train_b2d_lat_200k
+
+export PYTHONPATH=$(pwd)
+export PYTHONPATH="${CODE_DIR}/reference/Emu3:$PYTHONPATH"
+
+torchrun \
+  --nproc_per_node=${NGPUS} \
+  --nnodes=1 \
+  --node_rank=${RANK} \
+  --master_addr=${MASTER_ADDR} \
+  --master_port=${MASTER_PORT} \
+  train/train_lat_b2d.py \
+  --model_name_or_path ${CODE_DIR}/logs/train_nuplan_6va_v0.2_multi_node \
+  --model_config_path ${CODE_DIR}/configs/lat_fast_video_raw_image.json \
+  --output_dir logs/${EXP_NAME} \
+  --learning_rate 1e-4 \
+  --weight_decay 0.1 \
+  --max_grad_norm 5.0 \
+  --adam_beta1 0.9 \
+  --adam_beta2 0.95 \
+  --adam_epsilon 1e-6 \
+  --bf16 True \
+  --tf32 True \
+  --data_path ${DATAPATH} \
+  --b2d_image_root ${B2D_ROOT} \
+  --future_offset 5 \
+  --min_frame_idx 20 \
+  --scene_repeat 100 \
+  --max_steps 200000 \
+  --dataloader_num_workers 12 \
+  --lr_scheduler_type cosine \
+  --warmup_steps 1000 \
+  --per_device_train_batch_size 8 \
+  --frames 1 \
+  --max_position_embeddings 1500 \
+  --seed 0 \
+  --logging_steps 100 \
+  --gradient_checkpointing False \
+  --gradient_accumulation_steps 1 \
+  --save_strategy no \
+  --save_steps 50000 \
+  --evaluation_strategy steps \
+  --eval_steps 5000 \
+  --per_device_eval_batch_size 4 \
+  --eval_accumulation_steps 1 \
+  --driving True \
+  --report_to tensorboard \
+  --ddp_find_unused_parameters false \
+
+# Inference
+#python inference/inference_lat_b2d_image.py \
+#  --model_dir logs/${EXP_NAME} \
+#  --test_data_pkl ${DATAPATH} \
+#  --output_dir logs/${EXP_NAME}/vis_recon_b2d \
+#  --b2d_image_root ${B2D_ROOT} \
+#  --future_offset 5 \
+#  --min_frame_idx 20 \
+#  --scene_repeat 1 \
+#  --split_by_direction \

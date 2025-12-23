@@ -6332,3 +6332,307 @@ class Emu3LatentActionTokenizer_raw_video_based(Emu3PreTrainedModel):
             }
 
         return CausalLMOutputWithPast(loss=total_loss, logits=None, past_key_values=None)
+
+
+class Emu3LatentActionTokenizer_raw_image_bench2drive_based(Emu3PreTrainedModel):
+    _keys_to_ignore_on_save = [
+        "loss_fn_lpips", "loss_fn_lpips.*",
+    ]
+    """
+    Raw-image-based latent action VQ-VAE Tokenizer.
+
+    - Inputs: `img_cur_raw` (o_t), `img_fut_raw` (o_{t+1}) as pixels [B, C, H, W].
+    - Patchify both with stride=encoder_stride (default 16) to tokens [B, L, D].
+    - Append `num_latent_tokens` learnable encoder queries => [B, 2L+Q, D].
+    - Run several Emu3EncoderLayer (bidirectional attention) and extract the encoded queries.
+    - Vector-quantize queries to latent action tokens.
+    - Decoder: patchify o_t to [B, L, D], add pooled VQ feature via MLP, run Emu3EncoderLayer stack, then
+      Conv1x1 + PixelShuffle to reconstruct pixels.
+
+    Loss is intentionally left blank as requested.
+    """
+
+    def __init__(self, config: Emu3Config, is_eval = False, bev_aux_config: Optional[Emu3Config] = None):
+        super().__init__(config)
+        self.config = config
+        self.is_eval = is_eval
+
+        hidden = config.hidden_size
+        self.encoder_stride = int(getattr(config, "encoder_stride", 16))
+        self.num_channels = int(getattr(config, "num_channels", 3))
+
+        self.num_latent_tokens = int(getattr(config, "lat_num_tokens", 8))
+        self.vq_codebook_size = int(getattr(config, "lat_codebook_size", 128))
+
+        self.lat_num_encoder_layers = int(getattr(config, "lat_num_encoder_layers", 8))
+        self.lat_num_decoder_layers = int(getattr(config, "lat_num_decoder_layers", 12))
+
+        self.vq_embed_dim = int(getattr(config, "lat_vq_embed_dim", 32))
+        self.vq_beta = float(getattr(config, "lat_commitment_cost", 0.25))
+        # Loss weights (Moto-like)
+        self.commit_loss_w = float(getattr(config, "commit_loss_w", 1.0))
+        self.recon_loss_w = float(getattr(config, "recon_loss_w", 1.0))
+        self.perceptual_loss_w = float(getattr(config, "perceptual_loss_w", 1.0))
+
+        # Aux head for future action prediction (no state)
+        self.action_dim = int(getattr(config, "action_dim", 3))
+        self.aux_fut_action_len = int(getattr(config, "aux_fut_action_len", 2))
+        # weight for aux action loss (0.0 disables)
+        self.aux_action_loss_w = float(getattr(config, "aux_action_loss_w", 0.01))
+        self.use_abs_fut_action = True
+        if self.aux_action_loss_w > 0.0:
+            self.aux_action_head = nn.Sequential(
+                nn.Linear(self.vq_embed_dim * (self.num_latent_tokens - 2), hidden),
+                nn.SiLU(),
+                nn.Linear(hidden, self.action_dim),
+            )
+
+        # LPIPS loss for reconstruction — keep it UNREGISTERED
+        if not self.is_eval:
+            lpips_model = lpips.LPIPS(net='vgg').eval()
+            for p in lpips_model.parameters():
+                p.requires_grad_(False)
+
+            object.__setattr__(self, "_lpips", lpips_model)  # not registered as a submodule
+
+        # Gradient checkpointing flag for HF Trainer
+        self.gradient_checkpointing = False
+
+        # Patchify raw pixels -> tokens [B, L, D]
+        # Use separate modules for encoder and decoder patch embeddings.
+        self.encoder_patch_embed = nn.Conv2d(
+            in_channels=self.num_channels,
+            out_channels=hidden,
+            kernel_size=self.encoder_stride,
+            stride=self.encoder_stride,
+        )
+        self.decoder_patch_embed = nn.Conv2d(
+            in_channels=self.num_channels,
+            out_channels=hidden,
+            kernel_size=self.encoder_stride,
+            stride=self.encoder_stride,
+        )
+
+        # Learnable encoder queries
+        self.encoder_queries = nn.Parameter(torch.randn(self.num_latent_tokens, hidden) * 0.02)
+
+        # Encoder transformer (bidirectional)
+        self.encoder_layers = nn.ModuleList([
+            Emu3EncoderLayer(config, i) for i in range(self.lat_num_encoder_layers)
+        ])
+
+        # VQ bottleneck: down/up resamplers + codebook
+        self.vq_down_resampler = nn.Sequential(
+            nn.Linear(hidden, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, self.vq_embed_dim),
+        )
+        self.vector_quantizer = LATVectorQuantizer(
+            n_e=self.vq_codebook_size, e_dim=self.vq_embed_dim, beta=self.vq_beta
+        )
+        self.vq_up_resampler = nn.Sequential(
+            nn.Linear(self.vq_embed_dim, self.vq_embed_dim),
+            nn.SiLU(),
+            nn.Linear(self.vq_embed_dim, hidden),
+        )
+
+        # Decoder: fuse VQ feature (pooled) into o_t tokens, then transformer
+        self.decoder_query_pool = nn.Linear(self.num_latent_tokens * hidden, hidden)
+        self.decoder_layers = nn.ModuleList([
+            Emu3EncoderLayer(config, i) for i in range(self.lat_num_decoder_layers)
+        ])
+
+        # Pixel decoder: Conv1x1 -> PixelShuffle(stride)
+        self.pixel_decoder = nn.Sequential(
+            nn.Conv2d(
+                in_channels=hidden,
+                out_channels=self.encoder_stride ** 2 * self.num_channels,
+                kernel_size=1,
+            ),
+            nn.PixelShuffle(self.encoder_stride),
+        )
+        # Initialize conv with trunc_normal as requested (avoid chaining on return value)
+        with torch.no_grad():
+            w = self.pixel_decoder[0].weight
+            std = float(getattr(self.config, "initializer_range", 0.02))
+            # Initialize in fp32 then copy back to original dtype for stability
+            w_fp32 = w.detach().to(torch.float32)
+            try:
+                nn.init.trunc_normal_(w_fp32, mean=0.0, std=std)
+            except TypeError:
+                nn.init.trunc_normal_(w_fp32, 0.0, std)
+            w.copy_(w_fp32.to(w.dtype))
+            if self.pixel_decoder[0].bias is not None:
+                nn.init.zeros_(self.pixel_decoder[0].bias)
+
+    def _init_weights(self, module):
+        std = self.config.initializer_range
+        if isinstance(module, (nn.Linear, nn.Conv2d)):
+            module.weight.data.normal_(mean=0.0, std=std)
+            if module.bias is not None:
+                module.bias.data.zero_()
+        elif isinstance(module, nn.LayerNorm):
+            module.bias.data.zero_()
+            module.weight.data.fill_(1.0)
+
+    def _patchify(self, pixel_values: torch.Tensor, patch_module: nn.Module) -> Tuple[torch.Tensor, int, int]:
+        feat = patch_module(pixel_values)  # [B, D, H_p, W_p]
+        B, D, H_p, W_p = feat.shape
+        tokens = feat.flatten(2).transpose(1, 2)  # [B, L, D]
+        return tokens, H_p, W_p
+
+    def _run_transformer(self, x: torch.Tensor, layers: nn.ModuleList) -> torch.Tensor:
+        # x: [B, S, D]
+        B, S, _ = x.shape
+        pos = torch.arange(S, device=x.device, dtype=torch.long).view(1, -1).expand(B, -1)
+        h = x
+        for layer in layers:
+            if getattr(self, "gradient_checkpointing", False) and self.training:
+                out = self._gradient_checkpointing_func(
+                    layer.__call__,
+                    h,
+                    None,  # attention_mask
+                    pos,
+                    None,  # past_key_value
+                    False, # output_attentions
+                    False, # use_cache
+                )
+                h = out[0]
+            else:
+                h = layer(h, attention_mask=None, position_ids=pos, output_attentions=False, use_cache=False)[0]
+        return h
+
+    @add_start_docstrings_to_model_forward("Emu3LatentActionTokenizer_raw_pixel forward")
+    @replace_return_docstrings(output_type=CausalLMOutputWithPast, config_class="Emu3Config")
+    def forward(
+        self,
+        input_ids: Optional[torch.Tensor] = None,
+        img_cur_raw: torch.Tensor = None,
+        img_fut_raw: torch.Tensor = None,
+        bev_cur_map: Optional[torch.Tensor] = None,
+        bev_fut_map: Optional[torch.Tensor] = None,
+        fut_action: Optional[torch.Tensor] = None,
+        abs_fut_action: Optional[torch.Tensor] = None,
+        pre_action: Optional[torch.Tensor] = None,
+        cmd: Optional[torch.Tensor] = None,
+        token: Optional[torch.Tensor] = None,
+        # Generic
+        attention_mask: Optional[torch.Tensor] = None,  # unused
+        position_ids: Optional[torch.LongTensor] = None,
+        past_key_values: Optional[List[torch.FloatTensor]] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        labels: Optional[torch.LongTensor] = None,  # unused; we build labels internally
+        use_cache: Optional[bool] = None,
+        output_attentions: Optional[bool] = None,
+        output_hidden_states: Optional[bool] = None,
+        return_dict: Optional[bool] = None,
+    ):
+        r"""
+        Returns:
+            CausalLMOutputWithPast with fields:
+              - loss: total loss
+        """
+        # 1) Patchify both frames for encoder
+        H_orig, W_orig = img_fut_raw.shape[-2:]
+        cur_tokens_enc, H_p, W_p = self._patchify(img_cur_raw, self.encoder_patch_embed)
+        fut_tokens_enc, H2, W2 = self._patchify(img_fut_raw, self.encoder_patch_embed)
+        if (H_p != H2) or (W_p != W2):
+            raise ValueError("img_cur_raw and img_fut_raw produce different patch grids")
+        B, L, D = cur_tokens_enc.shape
+
+        # 2) Build encoder input: [cur, fut, queries]
+        queries = self.encoder_queries.unsqueeze(0).expand(B, -1, -1)  # [B, Q, D]
+        enc_in = torch.cat([cur_tokens_enc, fut_tokens_enc, queries], dim=1)   # [B, 2L+Q, D]
+
+        # 3) Transformer encoder (bidirectional)
+        enc_out = self._run_transformer(enc_in, self.encoder_layers)   # [B, 2L+Q, D]
+        q_start = 2 * L
+        q_end = q_start + self.num_latent_tokens
+        enc_q = enc_out[:, q_start:q_end, :]                            # [B, Q, D]
+
+        # 4) VQ bottleneck
+        z = self.vq_down_resampler(enc_q)                                # [B, Q, C_vq]
+        z_q, indices, vq_loss = self.vector_quantizer(z)                 # [B, Q, C_vq], [B, Q], scalar
+        z_up = self.vq_up_resampler(z_q)                                 # [B, Q, D]
+
+        # Aux action prediction from z_q (nostate)
+        aux_action_loss = None
+        if self.aux_action_loss_w > 0.0 and fut_action is not None:
+            # z_q去掉前两个，取后Q-2个
+            z_q_ego = z_q[:, 2:]  # [B, Q-2, C_vq]
+            z_flat = z_q_ego.reshape(B, -1)  # [B, (Q-2)*C_vq]
+            aux_pred = self.aux_action_head(z_flat)  # [B, L*f]
+            target = abs_fut_action.view(B, -1).to(aux_pred.dtype).to(aux_pred.device)
+            aux_action_loss = F.mse_loss(aux_pred, target)
+
+        # 5) Decoder fusion: use decoder patchify on img_cur_raw
+        img_cur_for_dec = img_cur_raw
+        cur_tokens_dec, Hd_p, Wd_p = self._patchify(img_cur_for_dec, self.decoder_patch_embed)  # [B, L, D]
+        if (Hd_p != H_p) or (Wd_p != W_p):
+            raise ValueError("Decoder patch grid mismatch with encoder grid")
+        pooled = self.decoder_query_pool(z_up.reshape(B, -1))            # [B, D]
+        add_feat = pooled.unsqueeze(1).expand(B, L, D)                   # [B, L, D]
+        dec_in = cur_tokens_dec + add_feat                               # [B, L, D]
+
+        # 6) Transformer decoder (bidirectional encoder-style)
+        dec_out = self._run_transformer(dec_in, self.decoder_layers)    # [B, L, D]
+
+        # 7) Unpatchify via Conv1x1 + PixelShuffle
+        feat_2d = dec_out.transpose(1, 2).reshape(B, D, H_p, W_p)        # [B, D, H_p, W_p]
+        recons = self.pixel_decoder(feat_2d)                          # [B, C, H_pad, W_pad]
+
+        # Losses
+        recon_loss = F.mse_loss(recons, img_fut_raw)
+
+        if self.perceptual_loss_w > 0.0:
+            lp = getattr(self, "_lpips", None)
+            if lp is not None:
+                # ensure device/dtype compatibility
+                lp = lp.to(recons.device)
+                perceptual_loss = lp(img_fut_raw.float(), recons.float()).mean().to(recon_loss.dtype)
+            else:
+                perceptual_loss = torch.zeros_like(recon_loss)
+        else:
+            perceptual_loss = torch.zeros_like(recon_loss)
+
+        total_loss = (
+            self.commit_loss_w * vq_loss
+            + self.recon_loss_w * recon_loss
+            + self.perceptual_loss_w * perceptual_loss
+        )
+        if aux_action_loss is not None:
+            total_loss = total_loss + self.aux_action_loss_w * aux_action_loss
+
+        # Active code usage in the batch
+        vq_active_code_num = torch.tensor(torch.unique(indices).shape[0]).float().to(total_loss.device)
+
+        # Logs for Trainer (float scalars)
+        try:
+            self._last_logs = {
+                "total_loss": float(total_loss.detach().cpu()),
+                "recon_loss": float(recon_loss.detach().cpu()),
+                "perceptual_loss": float(perceptual_loss.detach().cpu()),
+                "vq_loss": float(vq_loss.detach().cpu()),
+                "vq_active_code_num": float(vq_active_code_num.detach().cpu()),
+                **({"aux_action_loss": float(aux_action_loss.detach().cpu())} if aux_action_loss is not None else {}),
+            }
+        except Exception:
+            self._last_logs = {
+                "total_loss": total_loss.detach().item() if isinstance(total_loss, torch.Tensor) else float(total_loss),
+                "recon_loss": recon_loss.detach().item() if isinstance(recon_loss, torch.Tensor) else float(recon_loss),
+                "perceptual_loss": perceptual_loss.detach().item() if isinstance(perceptual_loss, torch.Tensor) else float(perceptual_loss),
+                "vq_loss": vq_loss.detach().item() if isinstance(vq_loss, torch.Tensor) else float(vq_loss),
+                "vq_active_code_num": float(vq_active_code_num),
+                **({"aux_action_loss": aux_action_loss.detach().item()} if isinstance(aux_action_loss, torch.Tensor) else {}),
+            }
+
+        return CausalLMOutputWithPast(loss=total_loss, logits=None, past_key_values=None)
+
+    # ---------------- HF generate 需要的接口 ----------------
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs: Optional[dict] = None, **kwargs):
+        super().gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+        self.gradient_checkpointing = True
+
+    def gradient_checkpointing_disable(self, **kwargs):
+        super().gradient_checkpointing_disable()
+        self.gradient_checkpointing = False
