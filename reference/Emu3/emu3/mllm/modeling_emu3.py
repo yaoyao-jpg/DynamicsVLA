@@ -2274,7 +2274,6 @@ class Emu3BaseQuery(Emu3PreTrainedModel, GenerationMixin):
         self.use_img_loss = False
         self.use_lat_loss = True
 
-
         # Future-image auxiliary head (VQ code prediction)
         if self.use_img_loss:
             self.aux_img_loss_weight = 0.1
@@ -2442,7 +2441,7 @@ class Emu3BaseQuery(Emu3PreTrainedModel, GenerationMixin):
                 shift_labels = shift_labels.view(-1).to(shift_logits.device)
                 loss = loss_fct(shift_logits, shift_labels)
 
-        elif not self.training:
+        else:
             logits = self.lm_head(hidden_states).float()
 
         # Aux loss (uses <fut> backbone features)
@@ -2562,6 +2561,7 @@ class Emu3BaseQuery(Emu3PreTrainedModel, GenerationMixin):
                     loss = self.aux_lat_loss_weight * lat_loss
                 else:
                     loss = loss + self.aux_lat_loss_weight * lat_loss
+
 
         # 后面返回的部分稍微兼容一下 logits = None 的情况
         if not return_dict:

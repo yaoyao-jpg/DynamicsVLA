@@ -1,4 +1,5 @@
 import warnings
+from collections import defaultdict
 from types import MethodType
 
 warnings.filterwarnings("ignore")
@@ -16,7 +17,7 @@ import torch
 from transformers import HfArgumentParser, AutoProcessor
 from trl import GRPOTrainer, GRPOConfig
 
-from driving_datasets import Emu3Driving_Navsim_2VA_GRPO_Dataset, Emu3Driving_Navsim_2VA_Dataset
+from driving_datasets import Emu3Driving_Navsim_2VA_GRPO_Dataset, Emu3Driving_Navsim_2VDynA_Query_GRPO_Dataset
 
 import sys
 
@@ -25,7 +26,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 
-from emu3.mllm import Emu3Tokenizer, Emu3Base, Emu3MoEConfig
+from emu3.mllm import Emu3Tokenizer, Emu3Base, Emu3BaseQuery, Emu3MoEConfig
 from emu3.mllm.modeling_emu3 import Emu3AutoRegressive_GRPO, ActionIDConstraintLogitsProcessor
 from transformers.generation.logits_process import LogitsProcessorList
 
@@ -40,6 +41,9 @@ from inference.navsim.navsim.navsim.planning.simulation.planner.pdm_planner.simu
     PDMSimulator,
 )
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
+from navsim.visualization.bev import add_configured_bev_on_ax, add_trajectory_to_bev_ax
+from navsim.visualization.plots import BEV_PLOT_CONFIG, TRAJECTORY_CONFIG, configure_bev_ax, configure_ax
+import matplotlib.pyplot as plt
 
 
 @dataclass
@@ -80,6 +84,10 @@ class DataArguments:
     cur_frame_idx: int = field(default=3)
     data_type: str = field(default="navsim_vava")
     pre_action_frames: int = field(default=3)
+    num_latent_tokens: int = field(default=8)
+    use_fut_num: int = field(default=2)
+    dyna_latent_size: int = field(default=128)
+    format_reward_weight: float = field(default=1.0)
     # GRPO-specific extras
     norm_stats_path: Optional[str] = field(default=None)
     norm_stats_domain: str = field(default="libero")
@@ -97,7 +105,7 @@ class TrainingArguments(GRPOConfig):
     image_area: Optional[int] = field(default=None)
     max_position_embeddings: Optional[int] = field(default=None)
     max_prompt_length: int | None = field(
-        default=1600,
+        default=1800,
         metadata={
             "help": "Maximum length of the prompt. If the prompt is longer than this value, it will be truncated left."
         },
@@ -110,7 +118,7 @@ class TrainingArguments(GRPOConfig):
         metadata={"help": "Temperature for sampling. The higher the temperature, the more random the completions."},
     )
     top_p: float = field(
-        default=1.0,
+        default=0.95,
         metadata={
             "help": "Float that controls the cumulative probability of the top tokens to consider. Must be in (0, 1]. "
             "Set to 1.0 to consider all tokens."
@@ -128,6 +136,38 @@ class TrainingArguments(GRPOConfig):
         metadata={
             "help": "Minimum token probability, which will be scaled by the probability of the most likely token. It "
             "must be a value between 0.0 and 1.0. Typical values are in the 0.01-0.2 range."
+        },
+    )
+    # reward相关
+    scale_rewards: str = field(
+        default="none",
+        metadata={
+            "help": "Specifies the scaling strategy for rewards. Supported values are: "
+            "`True` or `group'` (default): rewards are scaled by the standard deviation within each group, ensuring "
+            "unit variance within a group. "
+            "`'batch'`: rewards are scaled by the standard deviation across the entire batch, as recommended in the "
+            "PPO Lite paper. "
+            "`False` or `'none'`: no scaling is applied. The Dr. GRPO paper recommends not scaling rewards, as "
+            "scaling by the standard deviation introduces a question-level difficulty bias."
+        },
+    )
+    loss_type: str = field(
+        default="grpo",
+        metadata={
+            "help": "Specifies the loss formulation to use. Supported values are 'grpo', 'dapo', 'bnpo', and "
+            "'dr_grpo'. "
+            "'grpo': Aggregates token-level losses by normalizing over sequence length. Not recommended due to length "
+            "bias—this approach tends to prefer shorter completions with positive advantages and longer ones with "
+            "negative advantages. "
+            "'dapo' (default): Aggregates token-level losses by normalizing with the number of active token in the "
+            "global accumulated batch. This method was introduced in the DAPO paper to eliminate length bias. "
+            "'dr_grpo': Aggregates token-level losses by normalizing with a global constant. This method was "
+            "introduced in the Dr. GRPO paper to eliminate length bias. The value of the constant corresponds to "
+            "`max_completion_length`. "
+            "'bnpo': Aggregates token-level losses by normalizing with the number of active token in the local batch. "
+            "Note that normalization is performed over the local batch only, so results may slightly vary depending "
+            "on the local batch size, despite a constant effective batch size. When using "
+            "`per_device_train_batch_size==1`, the loss is equivalent to the GRPO loss."
         },
     )
 
@@ -167,6 +207,7 @@ class NavsimPDMReward:
         self.last_vocab_idx = tokenizer.pad_token_id - 1
         self.eoa_id = getattr(tokenizer, "eoa_token_id", 151845)
         self.allowed_start = self.last_vocab_idx - int(self.action_proc.vocab_size) + 1
+        self.boa_id = getattr(tokenizer, "boa_token_id", tokenizer.encode(tokenizer.boa_token)[0])
         self.max_action_tokens = max_action_tokens
         self.action_frames = action_frames
         self.action_dim = action_dim
@@ -182,6 +223,39 @@ class NavsimPDMReward:
         self.simulator = PDMSimulator(sampling)
         self.scorer = PDMScorer(sampling, PDMScorerConfig())
         self.cache_dict = {}
+
+        self.show_case = False
+        if self.show_case:
+            import os
+            os.environ["NUPLAN_MAP_VERSION"] = "nuplan-maps-v1.0"
+            os.environ["NUPLAN_MAPS_ROOT"] = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/maps"
+            os.environ["NAVSIM_EXP_ROOT"] = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/exp"
+            os.environ["NAVSIM_DEVKIT_ROOT"] = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/inference/navsim/navsim"
+            os.environ["OPENSCENE_DATA_ROOT"] = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim"
+            from hydra.core.global_hydra import GlobalHydra
+            GlobalHydra.instance().clear()
+            from pathlib import Path
+            import hydra
+            from hydra.utils import instantiate
+            from hydra import initialize_config_dir, compose
+            from hydra.utils import instantiate
+            from navsim.common.dataloader import SceneLoader
+            from navsim.common.dataclasses import SceneFilter, SensorConfig
+
+            SPLIT = "trainval"
+            FILTER = "navtrain"
+            config_dir = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/inference/navsim/navsim/navsim/planning/script/config/common/train_test_split/scene_filter"
+            with initialize_config_dir(config_dir=config_dir, version_base=None):
+                cfg = compose(config_name=FILTER)  # FILTER = "navtrain"
+            scene_filter = instantiate(cfg)
+            openscene_data_root = Path(os.getenv("OPENSCENE_DATA_ROOT"))
+
+            self.scene_loader = SceneLoader(
+                openscene_data_root / f"navsim_logs/{SPLIT}",
+                openscene_data_root / f"sensor_blobs/{SPLIT}",
+                scene_filter,
+                sensor_config=SensorConfig.build_all_sensors(),
+            )
 
     @staticmethod
     def _relative_to_absolute_se2(rel_traj: torch.Tensor) -> torch.Tensor:
@@ -216,9 +290,19 @@ class NavsimPDMReward:
     def _decode_completion(self, ids: List[int]) -> Optional[torch.Tensor]:
         if ids is None or len(ids) == 0:
             return None
+        if isinstance(ids, torch.Tensor):
+            ids = ids.tolist()
+        ids = [int(t) for t in ids]
 
+        # 必须从 <boa> 后开始读取 action 段，否则认为无效
+        if self.boa_id in ids:
+            start_idx = ids.index(self.boa_id) + 1
+        else:
+            return None
+
+        # 只收集 action vocab 区间内的 token，遇到 <eoa> 或达到上限就停
         action_band = []
-        for t in ids:
+        for t in ids[start_idx:]:
             if t == self.eoa_id:
                 break
             if self.allowed_start <= t <= self.last_vocab_idx:
@@ -251,8 +335,46 @@ class NavsimPDMReward:
         self.cache_dict[token_hex] = cache
         return cache
 
+    def _save_token_trajectories_2x2(self, tok, traj_rew_list, experiment_path):
+        """
+        将同一个 token 的最多 4 条轨迹按 2x2 画在一张图里并保存。
+        traj_rew_list: List[(traj_np or None, reward)]
+        """
+
+        # scene / human trajectory
+        scene = self.scene_loader.get_scene_from_token(tok)
+        trajectory_sampling = TrajectorySampling(time_horizon=4, interval_length=0.5)
+        human_trajectory = scene.get_future_trajectory(trajectory_sampling.num_poses)
+
+        frame_idx = scene.scene_metadata.num_history_frames - 1
+        scene_token = scene.scene_metadata.initial_token
+
+        # 2x2 子图
+        base_w, base_h = BEV_PLOT_CONFIG["figure_size"]
+        fig, axes = plt.subplots(2, 2, figsize=(base_w * 2, base_h * 2))
+        axes = axes.flatten()
+
+        # 取前 4 条（不足 4 条就少画几格）
+        to_plot = traj_rew_list[:4]
+
+        for i, ax in enumerate(axes):
+            traj_np, rew = to_plot[i]
+            add_configured_bev_on_ax(ax, scene.map_api, scene.frames[frame_idx])
+            add_trajectory_to_bev_ax(ax, human_trajectory, TRAJECTORY_CONFIG["human"])
+            agent_traj = Trajectory(traj_np)
+            add_trajectory_to_bev_ax(ax, agent_traj, TRAJECTORY_CONFIG["agent"])
+            configure_bev_ax(ax)
+            configure_ax(ax)
+            ax.set_title(f"reward={rew:.4f}")
+
+        out_path = os.path.join(experiment_path, f"{scene_token}.png")
+        fig.savefig(out_path, dpi=200, bbox_inches="tight")
+        plt.close(fig)
+
     def __call__(self, prompts, completions, completion_ids, token, **kwargs):
         rewards = []
+        # 按 token 收集 (traj_np, reward)
+        traj_reward_by_tok = defaultdict(list)
         for ids, tok in zip(completion_ids, token):
             traj_world = self._decode_completion(ids)
             if traj_world is None:
@@ -262,20 +384,110 @@ class NavsimPDMReward:
             if cache is None:
                 raise ValueError(f"{tok} is None in metric cache.")
             traj_tensor = traj_world[0] if traj_world.dim() == 3 else traj_world
-            traj = Trajectory(traj_tensor.cpu().numpy())
+            traj_np = traj_tensor.detach().cpu().numpy()
+            traj_obj = Trajectory(traj_np)
             pdm_result = pdm_score(
                 metric_cache=cache,
-                model_trajectory=traj,
+                model_trajectory=traj_obj,
                 future_sampling=self.simulator.proposal_sampling,
                 simulator=self.simulator,
                 scorer=self.scorer,
             )
-            rewards.append(float(asdict(pdm_result)["score"]))
+            rew = float(asdict(pdm_result)["score"])
+            rewards.append(rew)
+            traj_reward_by_tok[tok].append((traj_np, rew))
+
+        for tok, traj_rew_list in traj_reward_by_tok.items():
+            rews = [r for (_, r) in traj_rew_list]
+            print(f"{tok}:{rews}")
+
+        # 2) show：把某个 token 的 4 条轨迹按 2x2 保存到一张图
+        if self.show_case:
+            experiment_path = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/vis_case"
+            for tok, traj_rew_list in traj_reward_by_tok.items():
+                rews = [r for (_, r) in traj_rew_list]
+                print(f"{tok}:{rews}")
+                if len(rews) == 0 or max(rews) != 0.0:
+                    continue
+                self._save_token_trajectories_2x2(
+                    tok=tok,
+                    traj_rew_list=traj_rew_list,
+                    experiment_path=experiment_path,
+                )
+
         return rewards
 
 
+class NavsimFormatReward:
+    """
+    Format reward for dyn tokens + <eod><boa>...<eoa> (prompt ends with <bod>).
+    """
+
+    def __init__(
+        self,
+        tokenizer: Emu3Tokenizer,
+        action_tokenizer_path: str,
+        dynamic_vocab_size: int,
+        expected_dyn_tokens: int,
+    ):
+        self.tokenizer = tokenizer
+        self.action_proc = AutoProcessor.from_pretrained(action_tokenizer_path, trust_remote_code=True)
+        self.last_vocab_idx = tokenizer.pad_token_id - 1
+        self.allowed_start = self.last_vocab_idx - int(self.action_proc.vocab_size) + 1
+        self.pad_id = tokenizer.pad_token_id
+        self.eod_id = getattr(tokenizer, "eod_token_id", tokenizer.encode(tokenizer.eod_token)[0])
+        self.boa_id = getattr(tokenizer, "boa_token_id", tokenizer.encode(tokenizer.boa_token)[0])
+        self.eoa_id = getattr(tokenizer, "eoa_token_id", tokenizer.encode(tokenizer.eoa_token)[0])
+        self.dynamic_end = self.allowed_start - 1
+        self.dynamic_start = self.dynamic_end - dynamic_vocab_size + 1
+        self.expected_dyn_tokens = expected_dyn_tokens
+
+    def _format_reward(self, completion_ids) -> float:
+        if completion_ids is None:
+            return 0.0
+        if isinstance(completion_ids, torch.Tensor):
+            ids = completion_ids.tolist()
+        else:
+            ids = list(completion_ids)
+        ids = [int(t) for t in ids]
+
+        # 去掉末尾 PAD，避免 <eoa> 判断被 padding 干扰
+        while len(ids) > 0 and ids[-1] == self.pad_id:
+            ids.pop()
+
+        # 结构：dyn_tokens * N + <eod> + <boa> + ... + <eoa>
+        if len(ids) < self.expected_dyn_tokens + 3:
+            return 0.0
+        if ids[-1] != self.eoa_id:
+            return 0.0
+        if self.eod_id not in ids:
+            return 0.0
+        eod_idx = ids.index(self.eod_id)
+        if eod_idx != self.expected_dyn_tokens:
+            return 0.0
+        if eod_idx + 1 >= len(ids) or ids[eod_idx + 1] != self.boa_id:
+            return 0.0
+
+        # 动态 token 必须全部落在动态 vocab 区间内
+        dyn_ids = ids[:eod_idx]
+        for t in dyn_ids:
+            if t < self.dynamic_start or t > self.dynamic_end:
+                return 0.0
+
+        return 1.0
+
+    def __call__(self, prompts, completions, completion_ids, token=None, **kwargs):
+        for ids in completion_ids:
+            rew = self._format_reward(ids)
+            print(f"ids:{ids}. rew:{rew}")
+        return [self._format_reward(ids) for ids in completion_ids]
+
+
 def get_dataset_split(data_args, tokenizer):
-    full_dataset = Emu3Driving_Navsim_2VA_GRPO_Dataset(data_args, tokenizer=tokenizer)
+    if data_args.data_type == "navsim_2dyna_query":
+        full_dataset = Emu3Driving_Navsim_2VDynA_Query_GRPO_Dataset(data_args, tokenizer=tokenizer)
+    else:
+        full_dataset = Emu3Driving_Navsim_2VA_GRPO_Dataset(data_args, tokenizer=tokenizer)
     split = full_dataset.train_test_split(test_size=0.01, seed=42)
     return split["train"], split["test"]
 
@@ -310,23 +522,39 @@ def train():
     if hasattr(tokenizer, "model_input_names") and "token_type_ids" in tokenizer.model_input_names:
         tokenizer.model_input_names.remove("token_type_ids")
 
-    model = Emu3Base.from_pretrained(
+    model_cls = Emu3BaseQuery if data_args.data_type == "navsim_2dyna_query" else Emu3Base
+    model = model_cls.from_pretrained(
         model_args.model_name_or_path,
         config=model_config,
         attn_implementation="flash_attention_2" if training_args.attn_type == "fa2" else "sdpa",
         torch_dtype=torch.bfloat16 if training_args.bf16 else None,
     )
     model.config.max_action_tokens = data_args.max_action_tokens
+    if hasattr(model, "use_bev_loss"):
+        model.use_bev_loss = False
+    if hasattr(model, "use_lat_loss"):
+        model.use_lat_loss = False
+    if hasattr(model, "use_img_loss"):
+        model.use_img_loss = False
 
     # Action processor for vocab band / logits constraint
     action_proc = AutoProcessor.from_pretrained(data_args.action_tokenizer_path, trust_remote_code=True)
     last_vocab_idx = tokenizer.pad_token_id - 1
     V = int(action_proc.vocab_size)
-    start_id = int(last_vocab_idx - V + 1)
-    end_id = int(last_vocab_idx + 1)
-    allowed_ids = list(range(start_id, end_id))
     eoa_id = getattr(tokenizer, "eoa_token_id", tokenizer.encode(tokenizer.eoa_token)[0])
-    allowed_ids.append(eoa_id)
+    if data_args.data_type == "navsim_2dyna_query":
+        dyn_size = int(data_args.dyna_latent_size)
+        start_id = int(last_vocab_idx - V - dyn_size + 1)
+        end_id = int(last_vocab_idx + 1)
+        allowed_ids = list(range(start_id, end_id))
+        boa_id = getattr(tokenizer, "boa_token_id", tokenizer.encode(tokenizer.boa_token)[0])
+        eod_id = getattr(tokenizer, "eod_token_id", tokenizer.encode(tokenizer.eod_token)[0])
+        allowed_ids.extend([eoa_id, boa_id, eod_id])
+    else:
+        start_id = int(last_vocab_idx - V + 1)
+        end_id = int(last_vocab_idx + 1)
+        allowed_ids = list(range(start_id, end_id))
+        allowed_ids.append(eoa_id)
 
     # dataset
     data_args.driving = True
@@ -335,8 +563,10 @@ def train():
     data_args.use_previous_actions = True
     train_dataset, eval_dataset = get_dataset_split(data_args, tokenizer)
 
+    expected_dyn_tokens = data_args.num_latent_tokens * data_args.use_fut_num
+
     # reward
-    reward_fn = NavsimPDMReward(
+    pdm_reward_fn = NavsimPDMReward(
         tokenizer=tokenizer,
         action_tokenizer_path=data_args.action_tokenizer_path,
         norm_stats_path=data_args.norm_stats_path,
@@ -346,12 +576,25 @@ def train():
         action_dim=data_args.action_dim,
         max_action_tokens=data_args.max_action_tokens,
     )
+    reward_funcs = [pdm_reward_fn]
+
+    if data_args.data_type == "navsim_2dyna_query":
+        format_reward_fn = NavsimFormatReward(
+            tokenizer=tokenizer,
+            action_tokenizer_path=data_args.action_tokenizer_path,
+            dynamic_vocab_size=data_args.dyna_latent_size,
+            expected_dyn_tokens=expected_dyn_tokens,
+        )
+        reward_funcs.append(format_reward_fn)
+        if training_args.reward_weights is None:
+            training_args.reward_weights = [1.0, data_args.format_reward_weight]
 
     # TRL 需要 __name__
-    reward_fn.__name__ = reward_fn.__class__.__name__
+    for rf in reward_funcs:
+        rf.__name__ = rf.__class__.__name__
 
     # generation configs: ensure action rollout stops at <eoa>
-    gen_kwargs = {"do_sample":True}
+    gen_kwargs = {}
     gen_kwargs.setdefault("eos_token_id", eoa_id)
     gen_kwargs.setdefault("pad_token_id", tokenizer.pad_token_id)
     # gen_kwargs.setdefault("do_sample", True)
@@ -370,14 +613,18 @@ def train():
     # 绑定到当前 model 实例
     model.generate = MethodType(_generate_with_action_constraint, model)
 
-    training_args.max_completion_length = data_args.max_action_tokens
+    min_completion = data_args.max_action_tokens
+    if data_args.data_type == "navsim_2dyna_query":
+        min_completion = data_args.max_action_tokens + expected_dyn_tokens + 3
+    if training_args.max_completion_length is None or training_args.max_completion_length < min_completion:
+        training_args.max_completion_length = min_completion
     if training_args.max_prompt_length is None:
         training_args.max_prompt_length = training_args.max_position_embeddings or tokenizer.model_max_length
 
 
     trainer = GRPOTrainer(
         model=model,
-        reward_funcs=[reward_fn],
+        reward_funcs=reward_funcs,
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,

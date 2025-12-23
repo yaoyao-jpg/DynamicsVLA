@@ -2272,8 +2272,6 @@ class Emu3Driving_Navsim_2VA_GRPO_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         pre_action_ids = [self.last_vocab_idx - int(i) for i in pre_action_ids]
 
         # history actions（两段都要）
-        previous_action_ids = []
-        pre_previous_action_ids = []
         previous_actions = np.array(action[0:self.cur_idx])
         previous_action_ids = self.action_tokenizer(previous_actions)[0]
         previous_action_ids = [self.last_vocab_idx - int(i) for i in previous_action_ids]
@@ -2289,12 +2287,8 @@ class Emu3Driving_Navsim_2VA_GRPO_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         pre_input = self.tokenizer.bos_token + pre_prompt + pre_image_prompt
         cur_input = prompt + image_prompt
 
-        pre_tok = self.tokenizer(
-            pre_input, padding=False, return_token_type_ids=False, return_tensors="pt"
-        )
-        cur_tok = self.tokenizer(
-            cur_input, padding=False, return_token_type_ids=False, return_tensors="pt"
-        )
+        pre_tok = self.tokenizer(pre_input, padding=False, return_token_type_ids=False, return_tensors="pt")
+        cur_tok = self.tokenizer(cur_input, padding=False, return_token_type_ids=False, return_tensors="pt")
 
         pre_ids = self._to_1d(pre_tok["input_ids"])
         cur_ids = self._to_1d(cur_tok["input_ids"])
@@ -3519,3 +3513,142 @@ class Emu3Driving_Navsim_2VDynA_Query_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         sample["fut_lat"] = torch.tensor(full_dyn_lat, dtype=torch.long)  # [4*num_latent_tokens,]
 
         return sample
+
+
+class Emu3Driving_Navsim_2VDynA_Query_GRPO_Dataset(Emu3Driving_Navsim_2VA_Dataset):
+    """
+    GRPO dataset for Navsim 2V-Dyn-A Query:
+      prompt_ids := <bos> pre_prompt pre_image pre_prev_act <boa> pre_act <eoa>
+                    cur_prompt cur_image cur_prev_act [<fut>*N + <dyn>*M] <bod>
+    Completion should generate: dyn_ids <eod> <boa> action_ids <eoa>.
+    """
+
+    def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer"):
+        self.num_latent_tokens = args.num_latent_tokens
+        self.use_fut_num = args.use_fut_num
+        assert self.num_latent_tokens and self.use_fut_num, "num_latent_tokens and use_fut_num must be set"
+        super().__init__(args, tokenizer=tokenizer)
+
+    def __len__(self):
+        return len(self.data)
+
+    def train_test_split(self, test_size=0.05, seed=42):
+        total_size = len(self.data)
+        indices = np.arange(total_size)
+        rng = np.random.default_rng(seed)
+        rng.shuffle(indices)
+
+        split = int(total_size * (1 - test_size))
+        train_indices = indices[:split]
+        val_indices = indices[split:]
+
+        train_set = Subset(self, train_indices)
+        val_set = Subset(self, val_indices)
+        return {"train": train_set, "test": val_set}
+
+    @staticmethod
+    def _to_1d(x):
+        # tokenizer(..., return_tensors="pt") -> [1, L]
+        return x.squeeze(0) if hasattr(x, "dim") and x.dim() == 2 else x
+
+    def _build_query_sequence(self) -> torch.Tensor:
+        fut_id = self.tokenizer.encode(self.tokenizer.fut_token)[0]
+        dyn_id = self.tokenizer.encode(self.tokenizer.dyn_token)[0]
+        fut_ids = [fut_id] * 16 * 8 + [dyn_id] * (self.num_latent_tokens * 4)
+        return torch.tensor(fut_ids, dtype=torch.long)
+
+    def __getitem__(self, index: int):
+        scene = self.data[index]
+
+        token_hex = scene.get("token", None)
+        if token_hex is None:
+            raise ValueError(f"[GRPO Dataset] missing `token` at index={index}")
+        b = bytes.fromhex(token_hex)
+        bin_token = torch.tensor(list(b), dtype=torch.uint8)
+
+        prompt = scene["text"][self.cur_idx]
+        image_tokens_path = scene["image"]
+
+        pre_prompt = scene["pre_1s_text"][self.cur_idx]
+        pre_image_tokens_path = scene["pre_1s_image"]
+
+        action = scene["action"]
+        pre_action = scene["pre_1s_action"]
+
+        # === (1) 取视觉 tokens + 连续动作 ===
+        image_tokens, action_tokens = self.frames_to_tensor(
+            image_tokens_path, action_prompt=action, action_len=8
+        )
+        pre_image_tokens, pre_action_tokens = self.frames_to_tensor(
+            pre_image_tokens_path, action_prompt=pre_action, action_len=2
+        )
+        pre_action_tokens = np.array(pre_action_tokens)
+
+        if isinstance(action_tokens, list):
+            action_tokens = torch.cat([torch.tensor(item).unsqueeze(0) for item in action_tokens], dim=0)
+        if isinstance(pre_action_tokens, list):
+            pre_action_tokens = torch.cat([torch.tensor(item).unsqueeze(0) for item in pre_action_tokens], dim=0)
+
+        # === (2) 连续动作 -> FAST action ids ===
+        self.last_vocab_idx = self.tokenizer.pad_token_id - 1
+
+        action_ids = self.action_tokenizer(action_tokens)[0]
+        action_ids = [self.last_vocab_idx - int(i) for i in action_ids]
+
+        pre_action_ids = self.action_tokenizer(pre_action_tokens)[0]
+        pre_action_ids = [self.last_vocab_idx - int(i) for i in pre_action_ids]
+
+        # history actions
+        previous_actions = np.array(action[0:self.cur_idx])
+        previous_action_ids = self.action_tokenizer(previous_actions)[0]
+        previous_action_ids = [self.last_vocab_idx - int(i) for i in previous_action_ids]
+
+        pre_previous_actions = np.array(pre_action[0:self.cur_idx])
+        pre_previous_action_ids = self.action_tokenizer(pre_previous_actions)[0]
+        pre_previous_action_ids = [self.last_vocab_idx - int(i) for i in pre_previous_action_ids]
+
+        # === (3) 文本 + 视觉 tokens prompt ===
+        image_prompt = self.format_video_prompt(image_tokens)
+        pre_image_prompt = self.format_video_prompt(pre_image_tokens)
+
+        pre_input = self.tokenizer.bos_token + pre_prompt + pre_image_prompt
+        cur_input = prompt + image_prompt
+
+        pre_tok = self.tokenizer(pre_input, padding=False, return_token_type_ids=False, return_tensors="pt")
+        cur_tok = self.tokenizer(cur_input, padding=False, return_token_type_ids=False, return_tensors="pt")
+
+        pre_ids = self._to_1d(pre_tok["input_ids"])
+        cur_ids = self._to_1d(cur_tok["input_ids"])
+
+        # === (4) 拼接 prompt_ids，到 <bod> 位置为止 ===
+        pre_prev_ids = torch.tensor(pre_previous_action_ids, dtype=torch.long) if len(pre_previous_action_ids) else None
+        cur_prev_ids = torch.tensor(previous_action_ids, dtype=torch.long) if len(previous_action_ids) else None
+
+        pre_action_seq = self.wrap_action_sequence(pre_action_ids)  # <boa> pre_action <eoa>
+        query_seq = self._build_query_sequence()
+        bod_id = getattr(self.tokenizer, "bod_token_id", self.tokenizer.encode(self.tokenizer.bod_token)[0])
+        bod_tensor = torch.tensor([bod_id], dtype=torch.long)
+
+        parts = [pre_ids]
+        if pre_prev_ids is not None:
+            parts.append(pre_prev_ids)
+        parts.append(pre_action_seq)
+        parts.append(cur_ids)
+        if cur_prev_ids is not None:
+            parts.append(cur_prev_ids)
+        parts.append(query_seq)
+        parts.append(bod_tensor)
+
+        prompt_ids = torch.cat(parts, dim=0)
+        prompt_text = self.tokenizer.decode(
+            prompt_ids,
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+
+        return {
+            "prompt": prompt_text,
+            "token": token_hex,
+            "bin_token": bin_token,
+            "prompt_ids": prompt_ids,
+        }
