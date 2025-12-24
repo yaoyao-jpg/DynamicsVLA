@@ -2,7 +2,7 @@
   "architectures": [
     "Emu3Base"
   ],
-  "attention_dropout": 0.1,
+  "attention_dropout": 0.0,
   "boi_token_id": 151852,
   "bos_token_id": 151849,
   "eof_token_id": 151847,

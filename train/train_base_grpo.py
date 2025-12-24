@@ -12,6 +12,8 @@ import pickle
 import pathlib
 from dataclasses import dataclass, field, asdict
 from typing import Optional, List
+from pprint import pformat
+from transformers import GenerationConfig
 
 import torch
 from transformers import HfArgumentParser, AutoProcessor
@@ -29,6 +31,7 @@ sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 from emu3.mllm import Emu3Tokenizer, Emu3Base, Emu3BaseQuery, Emu3MoEConfig
 from emu3.mllm.modeling_emu3 import Emu3AutoRegressive_GRPO, ActionIDConstraintLogitsProcessor
 from transformers.generation.logits_process import LogitsProcessorList
+from transformers.generation.logits_process import LogitsProcessor
 
 from inference.navsim.navsim.navsim.common.dataclasses import Trajectory
 from inference.navsim.navsim.navsim.common.dataloader import MetricCacheLoader
@@ -181,6 +184,119 @@ def update_configs(model_config, args, fields):
     for f in fields:
         cross_update(model_config, args, f)
 
+class NavsimDynActionGrammarLogitsProcessor(LogitsProcessor):
+    """
+    Enforce grammar (variable-length action):
+      (<bod> if not present)
+      dyn_token x expected_dyn_tokens
+      <eod>
+      <boa>
+      action_token x <= max_action_tokens
+      <eoa> (model decides when to stop, after min_action_tokens)
+    """
+
+    def __init__(
+        self,
+        *,
+        bod_id: int,
+        eod_id: int,
+        boa_id: int,
+        eoa_id: int,
+        dyn_start: int,
+        dyn_end: int,
+        action_start: int,
+        action_end: int,
+        expected_dyn_tokens: int,
+        max_action_tokens: int,
+        min_action_tokens: int = 3,
+    ):
+        self.bod_id = int(bod_id)
+        self.eod_id = int(eod_id)
+        self.boa_id = int(boa_id)
+        self.eoa_id = int(eoa_id)
+
+        assert dyn_start <= dyn_end
+        assert action_start <= action_end
+        self.expected_dyn_tokens = int(expected_dyn_tokens)
+        self.max_action_tokens = int(max_action_tokens)
+        self.min_action_tokens = int(min_action_tokens)
+
+        self._dyn_ids = torch.arange(dyn_start, dyn_end + 1, dtype=torch.long)
+        self._act_ids = torch.arange(action_start, action_end + 1, dtype=torch.long)
+
+    def _keep_only(self, row_scores: torch.Tensor, allowed: torch.Tensor):
+        keep = row_scores.index_select(0, allowed)
+        row_scores.fill_(float("-inf"))
+        row_scores.index_copy_(0, allowed, keep)
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        B = scores.size(0)
+        device = scores.device
+        dyn_ids = self._dyn_ids.to(device)
+        act_ids = self._act_ids.to(device)
+        eoa_tensor = torch.tensor([self.eoa_id], device=device, dtype=torch.long)
+
+        for b in range(B):
+            ids = input_ids[b]
+
+            # 1) ensure <bod> exists (optional safety)
+            bod_pos = (ids == self.bod_id).nonzero(as_tuple=False)
+            if bod_pos.numel() == 0:
+                allowed = torch.tensor([self.bod_id], device=device, dtype=torch.long)
+                self._keep_only(scores[b], allowed)
+                continue
+
+            last_bod = int(bod_pos[-1].item())
+            after_bod = int(ids.numel() - last_bod - 1)
+
+            # 2) dyn tokens (exactly expected_dyn_tokens)
+            if after_bod < self.expected_dyn_tokens:
+                self._keep_only(scores[b], dyn_ids)
+                continue
+
+            # 3) force <eod>
+            if after_bod == self.expected_dyn_tokens:
+                allowed = torch.tensor([self.eod_id], device=device, dtype=torch.long)
+                self._keep_only(scores[b], allowed)
+                continue
+
+            # 4) force <boa>
+            if after_bod == self.expected_dyn_tokens + 1:
+                allowed = torch.tensor([self.boa_id], device=device, dtype=torch.long)
+                self._keep_only(scores[b], allowed)
+                continue
+
+            # 5) action segment (variable-length, allow <eoa>)
+            boa_pos = (ids == self.boa_id).nonzero(as_tuple=False)
+            if boa_pos.numel() == 0:
+                allowed = torch.tensor([self.boa_id], device=device, dtype=torch.long)
+                self._keep_only(scores[b], allowed)
+                continue
+
+            last_boa = int(boa_pos[-1].item())
+            tail = ids[last_boa + 1 :]  # tokens after <boa>
+
+            # If already ended, do not interfere
+            if (tail == self.eoa_id).any():
+                continue
+
+            act_count = int(tail.numel())
+
+            # Hard cap: if too long, force <eoa>
+            if act_count >= self.max_action_tokens:
+                self._keep_only(scores[b], eoa_tensor)
+                continue
+
+            # Before minimum length: disallow <eoa>
+            if act_count < self.min_action_tokens:
+                self._keep_only(scores[b], act_ids)
+                continue
+
+            # Normal action stage: allow action vocab + <eoa>
+            allowed = torch.cat([act_ids, eoa_tensor], dim=0)
+            self._keep_only(scores[b], allowed)
+
+        return scores
 
 class NavsimPDMReward:
     """
@@ -397,9 +513,9 @@ class NavsimPDMReward:
             rewards.append(rew)
             traj_reward_by_tok[tok].append((traj_np, rew))
 
-        for tok, traj_rew_list in traj_reward_by_tok.items():
-            rews = [r for (_, r) in traj_rew_list]
-            print(f"{tok}:{rews}")
+        # for tok, traj_rew_list in traj_reward_by_tok.items():
+        #     rews = [r for (_, r) in traj_rew_list]
+        #     print(f"{tok}:{rews}")
 
         # 2) show：把某个 token 的 4 条轨迹按 2x2 保存到一张图
         if self.show_case:
@@ -477,9 +593,9 @@ class NavsimFormatReward:
         return 1.0
 
     def __call__(self, prompts, completions, completion_ids, token=None, **kwargs):
-        for ids in completion_ids:
+        for ids, tok in zip(completion_ids, token):
             rew = self._format_reward(ids)
-            print(f"ids:{ids}. rew:{rew}")
+            print(f"tok:{tok}: ids:{ids}. rew:{rew}")
         return [self._format_reward(ids) for ids in completion_ids]
 
 
@@ -550,6 +666,32 @@ def train():
         boa_id = getattr(tokenizer, "boa_token_id", tokenizer.encode(tokenizer.boa_token)[0])
         eod_id = getattr(tokenizer, "eod_token_id", tokenizer.encode(tokenizer.eod_token)[0])
         allowed_ids.extend([eoa_id, boa_id, eod_id])
+        # Action processor for vocab band / logits constraint
+        action_proc = AutoProcessor.from_pretrained(data_args.action_tokenizer_path, trust_remote_code=True)
+        last_vocab_idx = tokenizer.pad_token_id - 1
+        V = int(action_proc.vocab_size)
+
+        eoa_id = getattr(tokenizer, "eoa_token_id", tokenizer.encode(tokenizer.eoa_token)[0])
+
+        # ====== 语法约束所需 token ids ======
+        bod_id = getattr(tokenizer, "bod_token_id", tokenizer.encode(tokenizer.bod_token)[0])
+        eod_id = getattr(tokenizer, "eod_token_id", tokenizer.encode(tokenizer.eod_token)[0])
+        boa_id = getattr(tokenizer, "boa_token_id", tokenizer.encode(tokenizer.boa_token)[0])
+
+        # ====== action/dyn vocab band（与你现有映射保持一致）=====
+        action_start = int(last_vocab_idx - V + 1)
+        action_end = int(last_vocab_idx)
+
+        expected_dyn_tokens = int(data_args.num_latent_tokens * data_args.use_fut_num)  # 你这里就是 16
+        dyn_size = int(data_args.dyna_latent_size)  # 你这里是 128
+        dyn_end = action_start - 1
+        dyn_start = dyn_end - dyn_size + 1
+
+        # generation configs: stop at <eoa>
+        training_args.generation_kwargs = {
+            "eos_token_id": eoa_id,
+            "pad_token_id": tokenizer.pad_token_id,
+        }
     else:
         start_id = int(last_vocab_idx - V + 1)
         end_id = int(last_vocab_idx + 1)
@@ -578,16 +720,16 @@ def train():
     )
     reward_funcs = [pdm_reward_fn]
 
-    if data_args.data_type == "navsim_2dyna_query":
-        format_reward_fn = NavsimFormatReward(
-            tokenizer=tokenizer,
-            action_tokenizer_path=data_args.action_tokenizer_path,
-            dynamic_vocab_size=data_args.dyna_latent_size,
-            expected_dyn_tokens=expected_dyn_tokens,
-        )
-        reward_funcs.append(format_reward_fn)
-        if training_args.reward_weights is None:
-            training_args.reward_weights = [1.0, data_args.format_reward_weight]
+    # if data_args.data_type == "navsim_2dyna_query":
+    #     format_reward_fn = NavsimFormatReward(
+    #         tokenizer=tokenizer,
+    #         action_tokenizer_path=data_args.action_tokenizer_path,
+    #         dynamic_vocab_size=data_args.dyna_latent_size,
+    #         expected_dyn_tokens=expected_dyn_tokens,
+    #     )
+    #     reward_funcs.append(format_reward_fn)
+    #     if training_args.reward_weights is None:
+    #         training_args.reward_weights = [1.0, data_args.format_reward_weight]
 
     # TRL 需要 __name__
     for rf in reward_funcs:
@@ -597,7 +739,6 @@ def train():
     gen_kwargs = {}
     gen_kwargs.setdefault("eos_token_id", eoa_id)
     gen_kwargs.setdefault("pad_token_id", tokenizer.pad_token_id)
-    # gen_kwargs.setdefault("do_sample", True)
     training_args.generation_kwargs = gen_kwargs
 
     def _generate_with_action_constraint(self, *args, logits_processor=None, **kwargs):
@@ -607,7 +748,29 @@ def train():
             # logits_processor 可能是 list 或 LogitsProcessorList
             lp = LogitsProcessorList(list(logits_processor))
 
-        lp.append(ActionIDConstraintLogitsProcessor(allowed_ids))
+        if data_args.data_type == "navsim_2dyna_query":
+            lp.append(
+                NavsimDynActionGrammarLogitsProcessor(
+                    bod_id=bod_id,
+                    eod_id=eod_id,
+                    boa_id=boa_id,
+                    eoa_id=eoa_id,
+                    dyn_start=dyn_start,
+                    dyn_end=dyn_end,
+                    action_start=action_start,
+                    action_end=action_end,
+                    expected_dyn_tokens=expected_dyn_tokens,
+                    max_action_tokens=data_args.max_action_tokens,
+                    min_action_tokens=3,
+                )
+            )
+        else:
+            # 非 query 任务：保留你原来的 action-only 约束（可选）
+            start_id = int(last_vocab_idx - V + 1)
+            end_id = int(last_vocab_idx + 1)
+            allowed_ids = list(range(start_id, end_id)) + [eoa_id]
+            lp.append(ActionIDConstraintLogitsProcessor(allowed_ids))
+
         return type(self).generate(self, *args, logits_processor=lp, **kwargs)
 
     # 绑定到当前 model 实例

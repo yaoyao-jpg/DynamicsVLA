@@ -20,7 +20,7 @@ else
   METRIC_CACHE_ROOT=/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/metric_cache/trainval
 fi
 
-DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_token_filter_case.pkl"
+DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg_w_token_filter_case.pkl"
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 NORM_STATS_PATH="${CODE_DIR}/configs/normalizer_navsim_trainval/norm_stats.json"
 
@@ -78,7 +78,7 @@ torchrun \
     --max_position_embeddings 1800 \
     --logging_steps 10 \
     --gradient_checkpointing True \
-    --gradient_accumulation_steps 2 \
+    --gradient_accumulation_steps 6 \
     --save_strategy no \
     --report_to tensorboard \
     --num_generations 8 \
