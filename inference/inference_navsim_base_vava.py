@@ -42,6 +42,113 @@ class ActionIDConstraintLogitsProcessor(LogitsProcessor):
         scores[~mask] = -float("inf")
         return scores
 
+class NavsimDynActionGrammarLogitsProcessor(LogitsProcessor):
+    """
+    Grammar (prompt ends with <bod>):
+      dyn_token x expected_dyn_tokens
+      <eod>
+      <boa>
+      action_token (variable length, <= max_action_tokens)
+      <eoa>  (model decides when to stop, after min_action_tokens)
+    """
+
+    def __init__(
+        self,
+        *,
+        bod_id: int,
+        eod_id: int,
+        boa_id: int,
+        eoa_id: int,
+        dyn_start: int,
+        dyn_end: int,
+        action_start: int,
+        action_end: int,
+        expected_dyn_tokens: int,
+        max_action_tokens: int,
+        min_action_tokens: int = 1,
+    ):
+        self.bod_id = int(bod_id)
+        self.eod_id = int(eod_id)
+        self.boa_id = int(boa_id)
+        self.eoa_id = int(eoa_id)
+
+        self.expected_dyn_tokens = int(expected_dyn_tokens)
+        self.max_action_tokens = int(max_action_tokens)
+        self.min_action_tokens = int(min_action_tokens)
+
+        self._dyn_ids = torch.arange(int(dyn_start), int(dyn_end) + 1, dtype=torch.long)
+        self._act_ids = torch.arange(int(action_start), int(action_end) + 1, dtype=torch.long)
+
+    def _keep_only(self, row_scores: torch.Tensor, allowed: torch.Tensor):
+        keep = row_scores.index_select(0, allowed)
+        row_scores.fill_(float("-inf"))
+        row_scores.index_copy_(0, allowed, keep)
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        B = scores.size(0)
+        device = scores.device
+        dyn_ids = self._dyn_ids.to(device)
+        act_ids = self._act_ids.to(device)
+        eoa_only = torch.tensor([self.eoa_id], device=device, dtype=torch.long)
+
+        for b in range(B):
+            ids = input_ids[b]
+
+            # locate the last <bod>
+            bod_pos = (ids == self.bod_id).nonzero(as_tuple=False)
+            if bod_pos.numel() == 0:
+                # 若 prompt 不含 <bod>，这里不给强行补，直接不约束
+                continue
+            last_bod = int(bod_pos[-1].item())
+            after_bod = int(ids.numel() - last_bod - 1)  # tokens generated after <bod>
+
+            # dyn tokens: exactly expected_dyn_tokens
+            if after_bod < self.expected_dyn_tokens:
+                self._keep_only(scores[b], dyn_ids)
+                continue
+
+            # then force <eod>
+            if after_bod == self.expected_dyn_tokens:
+                self._keep_only(scores[b], torch.tensor([self.eod_id], device=device, dtype=torch.long))
+                continue
+
+            # then force <boa>
+            if after_bod == self.expected_dyn_tokens + 1:
+                self._keep_only(scores[b], torch.tensor([self.boa_id], device=device, dtype=torch.long))
+                continue
+
+            # action segment (variable length)
+            boa_pos = (ids == self.boa_id).nonzero(as_tuple=False)
+            if boa_pos.numel() == 0:
+                # still waiting for <boa>
+                self._keep_only(scores[b], torch.tensor([self.boa_id], device=device, dtype=torch.long))
+                continue
+
+            last_boa = int(boa_pos[-1].item())
+            tail = ids[last_boa + 1 :]  # tokens after <boa>
+
+            # already ended -> no constraint
+            if (tail == self.eoa_id).any():
+                continue
+
+            act_count = int(tail.numel())
+
+            # hard cap -> force <eoa>
+            if act_count >= self.max_action_tokens:
+                self._keep_only(scores[b], eoa_only)
+                continue
+
+            # before min length -> disallow <eoa>
+            if act_count < self.min_action_tokens:
+                self._keep_only(scores[b], act_ids)
+                continue
+
+            # normal: allow action vocab + <eoa>
+            allowed = torch.cat([act_ids, eoa_only], dim=0)
+            self._keep_only(scores[b], allowed)
+
+        return scores
+
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -130,13 +237,6 @@ def main():
             .eval()
         )
 
-    GENERATION_CONFIG = GenerationConfig(
-        pad_token_id=model.config.pad_token_id,
-        bos_token_id=model.config.bos_token_id,
-        eos_token_id=151845, # <eoa> token
-        do_sample=False,
-    )
-
     tokenizer = Emu3Tokenizer.from_pretrained(CONFIG["vq_hub"], model_max_length=1400, use_fast=False)
     action_tokenizer = AutoProcessor.from_pretrained(
         CONFIG["fast_tokenizer"], trust_remote_code=True
@@ -145,20 +245,44 @@ def main():
     os.makedirs(CONFIG["output_dir"], exist_ok=True)
 
     last_token_id = tokenizer.pad_token_id - 1
+    V = int(action_tokenizer.vocab_size)
+    dyna_latent_size = int(args.dyna_latent_size)
 
-    dyna_latent_size = args.dyna_latent_size
-
-    if "dyn" in data_args.data_type:
-        allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size - dyna_latent_size  + 1, last_token_id + 1)) + [151845] + [151844] + [151843]
-    else:
-        allowed_token_ids = list(range(last_token_id - action_tokenizer.vocab_size + 1, last_token_id + 1)) + [151845]
-
-    logits_processor = [ActionIDConstraintLogitsProcessor(allowed_token_ids)]
-
+    # special ids
     boa_token_id = tokenizer.encode(tokenizer.boa_token)[0]
     bod_token_id = tokenizer.encode(tokenizer.bod_token)[0]
     eod_token_id = tokenizer.encode(tokenizer.eod_token)[0]
+    eoa_token_id = tokenizer.encode(tokenizer.eoa_token)[0]
 
+    # vocab bands (与你训练时的 band 逻辑一致)
+    action_start = last_token_id - V + 1
+    action_end = last_token_id
+    dyn_end = action_start - 1
+    dyn_start = dyn_end - dyna_latent_size + 1
+
+    expected_dyn_tokens = int(args.num_latent_tokens * args.use_fut_num)
+
+    if "dyn" in data_args.data_type:
+        # 分阶段语法约束：dyn固定长度 + <eod><boa> + action变长 + <eoa>
+        logits_processor = [
+            NavsimDynActionGrammarLogitsProcessor(
+                bod_id=bod_token_id,
+                eod_id=eod_token_id,
+                boa_id=boa_token_id,
+                eoa_id=eoa_token_id,
+                dyn_start=dyn_start,
+                dyn_end=dyn_end,
+                action_start=action_start,
+                action_end=action_end,
+                expected_dyn_tokens=expected_dyn_tokens,
+                max_action_tokens=15,  # 建议与训练/FAST decode一致；如你要更长可改
+                min_action_tokens=2,  # 防止空 action；如允许空可设 0
+            )
+        ]
+    else:
+        # 非 dyn：保持你原来的简单 band 约束（action vocab + <eoa>）
+        allowed_token_ids = list(range(action_start, action_end + 1)) + [eoa_token_id]
+        logits_processor = [ActionIDConstraintLogitsProcessor(allowed_token_ids)]
 
     if data_args.data_type == "navsim" or data_args.data_type == "navsim_vava":
         dataset = Emu3Driving_Navsim_2VA_Dataset(data_args, tokenizer=tokenizer)
@@ -189,6 +313,13 @@ def main():
         total=len(rank_indices),
         desc=f"Rank {rank}",
         position=rank,
+    )
+
+    GENERATION_CONFIG = GenerationConfig(
+        pad_token_id=model.config.pad_token_id,
+        bos_token_id=model.config.bos_token_id,
+        eos_token_id=eoa_token_id,  # <eoa>
+        do_sample=False,
     )
 
     for batch, original_idx in pbar:

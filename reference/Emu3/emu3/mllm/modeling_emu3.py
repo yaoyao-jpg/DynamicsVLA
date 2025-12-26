@@ -3854,8 +3854,7 @@ class Emu3QFormer(Emu3PreTrainedModel):
 
         vlm_position_ids_original = position_ids
         if vlm_position_ids_original is None:
-            vlm_position_ids_original = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(
-                batch_size, -1)
+            vlm_position_ids_original = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
 
         combined_attention_mask_4d = Emu3Pi0.create_causal_style_attention_mask(
             vlm_seq_len, action_seq_len, attention_mask,
@@ -3971,8 +3970,7 @@ class Emu3QFormer(Emu3PreTrainedModel):
 
         vlm_position_ids_original = position_ids
         if vlm_position_ids_original is None:
-            vlm_position_ids_original = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(
-                batch_size, -1)
+            vlm_position_ids_original = torch.arange(vlm_seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
 
         combined_attention_mask_4d = Emu3Pi0.create_causal_style_attention_mask(
             vlm_seq_len, action_seq_len, attention_mask,

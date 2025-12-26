@@ -1487,7 +1487,10 @@ class Emu3Driving_LatentActionTokenizer_bev_Dataset(Emu3SFTDataset):
     """
 
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer", is_train: bool = True):
-        super().__init__()
+        original_random = getattr(args, "random_frame_sampling", True)
+        if not original_random:
+            args.random_frame_sampling = True
+        super().__init__(args, tokenizer=tokenizer)
         self.args = args
         self.tokenizer = tokenizer
         with open(args.data_path, "rb") as f:
@@ -2813,7 +2816,6 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
         pre_dyn_ids = map_dyn(pre_dyn_lat)
 
         # 段 1：pre_1s Image + Pre_Action + <boa> pre_action <eoa>
-        pre_sample = self.append_dynamic_to_sample_with_labels(pre_sample, pre_dyn_ids, add_dynamic_label=True)
         pre_sample = self.append_action_to_sample_with_labels(pre_sample, pre_action_ids, add_action_label=True)
 
         # 段 2：当前 Image + Pre_Action + <bod> dyn <eod> + <boa> action <eoa>

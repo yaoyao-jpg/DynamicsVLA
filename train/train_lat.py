@@ -215,7 +215,7 @@ def load_model(
     if data_args.data_type == "video":
         return Emu3LatentActionTokenizer_raw_video_based(config=model_config)
     elif data_args.data_type == "bev":
-        return Emu3LatentActionTokenizer_bev_based(config=model_config)
+        return Emu3LatentActionTokenizer_bev_based(config=bev_model_config)
     else:
         return Emu3LatentActionTokenizer_raw_image_based(config=model_config, bev_aux_config=bev_model_config)
 

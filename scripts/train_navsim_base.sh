@@ -75,7 +75,7 @@ export PYTHONPATH=${CODE_DIR}/inference/navsim/navsim:$PYTHONPATH
 #    --frames 1 \
 #    --action_frames 8 \
 #    --max_position_embeddings 1500 \
-#    --seed 42 \
+#    --seed 0 \
 #    --logging_steps 10 \
 #    --gradient_checkpointing True \
 #    --gradient_accumulation_steps 1 \
