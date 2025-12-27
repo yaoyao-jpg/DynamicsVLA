@@ -24,7 +24,7 @@ DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_tra
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 NORM_STATS_PATH="${CODE_DIR}/configs/normalizer_navsim_trainval/norm_stats.json"
 
-EXP_NAME=train_navsim_base_grpo_debug
+EXP_NAME=train_navsim_dyn_grpo_kl_1e-3
 DATA_TYPE=navsim_2dyna_query
 
 use_fut_num=2
@@ -76,36 +76,36 @@ torchrun \
     --frames 1 \
     --action_frames 8 \
     --max_position_embeddings 1800 \
-    --logging_steps 10 \
+    --logging_steps 5 \
     --gradient_checkpointing True \
     --gradient_accumulation_steps 6 \
     --save_strategy no \
     --report_to tensorboard \
     --num_generations 8 \
     --max_completion_length ${max_completion_length} \
-    --beta 0.01 \
+    --beta 0.001 \
     --use_vllm False
 
 
 
-## inference
-#torchrun --nproc_per_node=${NGPUS} \
-#     --master_port=${MASTER_PORT} \
-#     --master_addr=${MASTER_ADDR} \
-#     inference/inference_navsim_base_vava.py \
-#     --emu_hub logs/${EXP_NAME} \
-#     --output_dir logs/${EXP_NAME}/json_output \
-#     --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg.pkl \
-#     --data_type ${DATA_TYPE} \
-#     --num_latent_tokens ${num_latent_tokens} \
-#     --use_fut_num ${use_fut_num} \
-#     --dyna_latent_size ${dyna_latent_size} \
-#
-#
-# # NAVSIM metric
-#/mnt/vdb1/yingyan.li/anaconda3/envs/navsim/bin/python inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
-#   train_test_split=navtest \
-#   agent=emu_vla_agent \
-#   agent.experiment_path=${CODE_DIR}/logs/${EXP_NAME}/json_output \
-#   experiment_name=${EXP_NAME} \
-#   metric_cache_path=/mnt/vdb1/yingyan.li/navsim/cache/test_cache/metric_cache
+# inference
+torchrun --nproc_per_node=${NGPUS} \
+     --master_port=${MASTER_PORT} \
+     --master_addr=${MASTER_ADDR} \
+     inference/inference_navsim_base_vava.py \
+     --emu_hub logs/${EXP_NAME} \
+     --output_dir logs/${EXP_NAME}/json_output \
+     --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg.pkl \
+     --data_type ${DATA_TYPE} \
+     --num_latent_tokens ${num_latent_tokens} \
+     --use_fut_num ${use_fut_num} \
+     --dyna_latent_size ${dyna_latent_size} \
+
+
+ # NAVSIM metric
+/mnt/vdb1/yingyan.li/anaconda3/envs/navsim/bin/python inference/navsim/navsim/navsim/planning/script/run_pdm_score.py \
+   train_test_split=navtest \
+   agent=emu_vla_agent \
+   agent.experiment_path=${CODE_DIR}/logs/${EXP_NAME}/json_output \
+   experiment_name=${EXP_NAME} \
+   metric_cache_path=/mnt/vdb1/yingyan.li/navsim/cache/test_cache/metric_cache
