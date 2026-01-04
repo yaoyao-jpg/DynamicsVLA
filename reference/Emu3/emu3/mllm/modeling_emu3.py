@@ -5319,6 +5319,146 @@ class LATVectorQuantizer(nn.Module):
         return z  # [BN, D]
 
 
+class LATVectorQuantizerSplitHalf(nn.Module):
+    """
+    Same as LATVectorQuantizer, except:
+    - First N/2 tokens can only use first half of codebook (0..K/2-1)
+    - Last  N/2 tokens can only use second half of codebook (K/2..K-1)
+    """
+
+    def __init__(
+        self,
+        n_e: int,
+        e_dim: int,
+        beta: float = 0.25,
+        code_restart: bool = True,
+        restart_steps: int = 500,
+    ):
+        super().__init__()
+        self.n_e = int(n_e)
+        self.e_dim = int(e_dim)
+        self.beta = float(beta)
+        self.code_restart = bool(code_restart)
+        self.restart_steps = int(restart_steps)
+
+        assert self.n_e % 2 == 0, "n_e must be even for split codebooks."
+        self.half_k = self.n_e // 2
+
+        self.embedding = nn.Embedding(self.n_e, self.e_dim)
+        nn.init.uniform_(self.embedding.weight, -1.0 / self.n_e, 1.0 / self.n_e)
+
+        self.register_buffer("usage", torch.zeros(self.n_e, dtype=torch.float32), persistent=False)
+        self.register_buffer("step_count", torch.zeros((), dtype=torch.long), persistent=False)
+
+    @torch.no_grad()
+    def update_usage(self, indices_flat: torch.Tensor) -> None:
+        if indices_flat.numel() == 0:
+            return
+        counts = torch.bincount(indices_flat, minlength=self.n_e).to(self.usage.dtype)
+        if counts.device != self.usage.device:
+            counts = counts.to(self.usage.device)
+        self.usage.add_(counts)
+
+    @torch.no_grad()
+    def random_restart(self) -> None:
+        if not self.code_restart:
+            return
+        dead = (self.usage < 1).nonzero(as_tuple=False).squeeze(1)
+        if dead.numel() == 0:
+            return
+
+        # Split dead codes by half, restart within the same half only.
+        dead0 = dead[dead < self.half_k]
+        dead1 = dead[dead >= self.half_k]
+
+        if dead0.numel() > 0:
+            rand0 = torch.randint(
+                low=0, high=self.half_k, size=(dead0.numel(),), device=self.embedding.weight.device
+            )
+            self.embedding.weight.data[dead0] = self.embedding.weight.data[rand0]
+
+        if dead1.numel() > 0:
+            rand1 = torch.randint(
+                low=self.half_k, high=self.n_e, size=(dead1.numel(),), device=self.embedding.weight.device
+            )
+            self.embedding.weight.data[dead1] = self.embedding.weight.data[rand1]
+
+    @torch.no_grad()
+    def reset_usage(self) -> None:
+        self.usage.zero_()
+
+    def forward(self, z: torch.Tensor):
+        # z: [B, N, D]
+        B, N, D = z.shape
+        assert N % 2 == 0, "N must be even for split token halves."
+        N2 = N // 2
+
+        e_w = self.embedding.weight  # [K, D]
+        e0 = e_w[: self.half_k]      # [K/2, D]
+        e1 = e_w[self.half_k :]      # [K/2, D]
+
+        # -------- first half tokens -> first half codebook --------
+        z0 = z[:, :N2, :].reshape(-1, D)  # [B*N/2, D]
+        d0 = (
+            z0.pow(2).sum(1, keepdim=True)
+            - 2.0 * (z0 @ e0.t())
+            + e0.pow(2).sum(1).unsqueeze(0)
+        )  # [B*N/2, K/2]
+        idx0 = torch.argmin(d0, dim=1)  # [B*N/2] in [0, K/2)
+
+        # -------- second half tokens -> second half codebook --------
+        z1 = z[:, N2:, :].reshape(-1, D)  # [B*N/2, D]
+        d1 = (
+            z1.pow(2).sum(1, keepdim=True)
+            - 2.0 * (z1 @ e1.t())
+            + e1.pow(2).sum(1).unsqueeze(0)
+        )  # [B*N/2, K/2]
+        idx1_local = torch.argmin(d1, dim=1)             # [B*N/2] in [0, K/2)
+        idx1 = idx1_local + self.half_k                  # shift to [K/2, K)
+
+        # Concatenate indices back to [B*N]
+        indices_flat = torch.cat([idx0, idx1], dim=0)    # [B*N]
+
+        # Usage tracking & periodic restart ONLY during training
+        if self.training and self.code_restart:
+            with torch.no_grad():
+                self.update_usage(indices_flat)
+                self.step_count.add_(1)
+                if self.restart_steps > 0 and (int(self.step_count.item()) % self.restart_steps == 0):
+                    self.random_restart()
+                    self.reset_usage()
+
+        # Quantize
+        z_q0 = self.embedding(idx0).view(B, N2, D)
+        z_q1 = self.embedding(idx1).view(B, N2, D)
+        z_q = torch.cat([z_q0, z_q1], dim=1)  # [B, N, D]
+
+        # VQ-VAE losses
+        commit = F.mse_loss(z_q.detach(), z)
+        codebk = F.mse_loss(z_q, z.detach())
+        vq_loss = codebk + self.beta * commit
+
+        # Straight-through estimator
+        z_q = z + (z_q - z).detach()
+
+        return z_q, indices_flat.view(B, N), vq_loss
+
+    @torch.no_grad()
+    def get_codebook_entry(
+        self, indices: torch.Tensor, B: Optional[int] = None, N: Optional[int] = None
+    ) -> torch.Tensor:
+        if indices.dtype != torch.long:
+            indices = indices.long()
+        flat = indices.view(-1)
+        z = self.embedding(flat)  # [BN, D]
+        if indices.ndim == 2:
+            B_i, N_i = indices.shape
+            return z.view(B_i, N_i, self.e_dim)
+        if B is not None and N is not None:
+            return z.view(B, N, self.e_dim)
+        return z
+
+
 class BEVAuxHead(nn.Module):
     """
     Lightweight BEV decoder head that conditions on current BEV map and LAT z_q,
@@ -5437,6 +5577,7 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
         self.num_channels = int(getattr(config, "num_channels", 3))
 
         self.num_latent_tokens = int(getattr(config, "lat_num_tokens", 8))
+        self.use_ego_num = int(getattr(config, "use_ego_num", 6))
         self.vq_codebook_size = int(getattr(config, "lat_codebook_size", 128))
 
         self.lat_num_encoder_layers = int(getattr(config, "lat_num_encoder_layers", 8))
@@ -5458,13 +5599,13 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
         if self.aux_action_loss_w > 0.0:
             if self.use_abs_fut_action:
                 self.aux_action_head = nn.Sequential(
-                    nn.Linear(self.vq_embed_dim * (self.num_latent_tokens - 2), hidden),
+                    nn.Linear(self.vq_embed_dim * self.use_ego_num, hidden),
                     nn.SiLU(),
                     nn.Linear(hidden, self.action_dim),
                 )
             else:
                 self.aux_action_head = nn.Sequential(
-                    nn.Linear(self.vq_embed_dim * (self.num_latent_tokens - 2), hidden),
+                    nn.Linear(self.vq_embed_dim * self.use_ego_num, hidden),
                     nn.SiLU(),
                     nn.Linear(hidden, self.aux_fut_action_len * self.action_dim),
                 )
@@ -5520,7 +5661,7 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
             nn.SiLU(),
             nn.Linear(hidden, self.vq_embed_dim),
         )
-        self.vector_quantizer = LATVectorQuantizer(
+        self.vector_quantizer = LATVectorQuantizerSplitHalf(
             n_e=self.vq_codebook_size, e_dim=self.vq_embed_dim, beta=self.vq_beta
         )
         self.vq_up_resampler = nn.Sequential(
@@ -5651,9 +5792,9 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
         # Aux action prediction from z_q (nostate)
         aux_action_loss = None
         if self.aux_action_loss_w > 0.0 and fut_action is not None:
-            # z_q去掉前两个，取后Q-2个
-            z_q_ego = z_q[:, 2:]  # [B, Q-2, C_vq]
-            z_flat = z_q_ego.reshape(B, -1)  # [B, (Q-2)*C_vq]
+            # z_q取前self.use_env_num个
+            z_q_ego = z_q[:, :self.use_ego_num]  # [B, self.use_ego_num, C_vq]
+            z_flat = z_q_ego.reshape(B, -1)  # [B, self.use_ego_num*C_vq]
             aux_pred = self.aux_action_head(z_flat)  # [B, L*f]
             if self.use_abs_fut_action:
                 target = abs_fut_action.view(B, -1).to(aux_pred.dtype).to(aux_pred.device)

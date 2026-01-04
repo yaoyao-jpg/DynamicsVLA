@@ -62,12 +62,12 @@ torchrun \
   --ddp_find_unused_parameters false \
 
 # Inference
-#python inference/inference_lat_b2d_image.py \
-#  --model_dir logs/${EXP_NAME} \
-#  --test_data_pkl ${DATAPATH} \
-#  --output_dir logs/${EXP_NAME}/vis_recon_b2d \
-#  --b2d_image_root ${B2D_ROOT} \
-#  --future_offset 5 \
-#  --min_frame_idx 20 \
-#  --scene_repeat 1 \
-#  --split_by_direction \
+python inference/inference_lat_b2d_image.py \
+  --model_dir logs/${EXP_NAME} \
+  --data_path ${DATAPATH} \
+  --output_dir logs/${EXP_NAME}/vis_recon_b2d \
+  --b2d_image_root ${B2D_ROOT} \
+  --future_offset 5 \
+  --min_frame_idx 20 \
+  --scene_repeat 1 \
+  --split_by_direction \

@@ -5,6 +5,8 @@ import os
 import os.path as osp
 import random
 import pickle
+import glob
+import gzip
 import torch
 import torch.nn.functional as F
 import numpy as np
@@ -1273,75 +1275,157 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
 
 class Emu3Driving_LatentActionTokenizer_raw_image_bench2drive_Dataset(Emu3SFTDataset):
     """
-    Dataset for training a Latent Action VQ-VAE tokenizer on bench2drive data.
-    - Uses CAM_FRONT raw images for current and future frames
-    - Future frame is frame_idx + 5 within the same scene
-    - Image pipeline: 1600x900 -> resize(0.4) -> 640x360 -> crop(0,40,640,360)
-      -> 640x320 -> resize to 640x640 -> normalize to [-1, 1]
-    - abs_fut_action is computed from ego_translation/yaw deltas
+    Dataset for bench2drive raw-image LAT.
+
+    - Scenes are collected from <base_root>/data/simlingo/*/*/*/Town*
+    - Routes are filtered by results.json.gz (failed routes removed)
+    - Images are from <route>/rgb/*.jpg
+    - Measurements are from <route>/measurements/*.json.gz
+    - Images: 1024x512 -> 512x256
+    - abs_fut_action = delta of (x, y, yaw) from pos_global/theta
     """
 
     def __init__(self, args: "DataArguments", tokenizer: "Emu3Tokenizer", is_train: bool = True):
-        original_random = getattr(args, "random_frame_sampling", True)
-        if not original_random:
-            args.random_frame_sampling = True
-        super().__init__(args, tokenizer=tokenizer)
-        if not original_random:
-            args.random_frame_sampling = original_random
-            with open(args.data_path, "rb") as f:
-                self.data = pickle.load(f)
+        Dataset.__init__(self)
+        self.args = args
+        self.tokenizer = tokenizer
 
         self.cur_idx = getattr(args, "cur_frame_idx", 0)
         self.future_offset = int(getattr(args, "future_offset", 5))
-        self.image_root = getattr(
-            args,
-            "b2d_image_root",
-            "/mnt/nvme0n1p1/shuyao.shang/VLA_Emu_Huawei/b2d_data/data/bench2drive",
-        )
         self.scene_repeat = int(getattr(args, "scene_repeat", 100))
+        self.min_frame_idx = int(getattr(args, "min_frame_idx", 10))
         self.rng = random.Random(getattr(args, "seed", 42))
-        self.min_frame_idx = int(getattr(args, "min_frame_idx", 20))
 
         self.is_train = is_train
         self.random_pair_sampling = bool(is_train)
 
-        self.scene_frames = {}
-        for entry in self.data:
-            folder = entry.get("folder")
-            frame_idx = entry.get("frame_idx")
-            if folder is None or frame_idx is None:
-                raise ValueError("Invalid bench2drive entry (missing folder/frame_idx).")
-            frame_map = self.scene_frames.setdefault(folder, {})
-            frame_map[int(frame_idx)] = entry
+        self.repo_path = getattr(args, "repo_path", "")
+        self.data_path = getattr(args, "data_path", "/mnt/vdb1/bing.zhan/public_datasets/simlingo")
+        base_root = self.data_path
+        self.base_root = osp.normpath(base_root)
 
+        self.total_routes = 0
+        self.crashed_routes = 0
+        self.fail_reasons = {}
+
+        self.scene_img_paths = {}
+        self.scene_meas_paths = {}
         self.scene_valid_frames = {}
-        for folder, frame_map in self.scene_frames.items():
-            valid = [
-                idx for idx in frame_map.keys()
-                if idx >= self.min_frame_idx and (idx + self.future_offset) in frame_map
-            ]
+
+        route_dirs = glob.glob(osp.join(self.base_root, "data", "simlingo", "*", "*", "*", "Town*"))
+        route_dirs.sort()
+        route_dirs = self._filter_routes(route_dirs)
+
+        for route_dir in route_dirs:
+            img_map = self._index_files(osp.join(route_dir, "rgb"), ".jpg")
+            meas_map = self._index_files(osp.join(route_dir, "measurements"), ".json.gz")
+            if not img_map or not meas_map:
+                continue
+
+            valid = []
+            for idx in img_map.keys():
+                if idx < self.min_frame_idx:
+                    continue
+                fut_idx = idx + self.future_offset
+                if idx in meas_map and fut_idx in img_map and fut_idx in meas_map:
+                    valid.append(idx)
+
             if valid:
-                self.scene_valid_frames[folder] = sorted(valid)
+                self.scene_img_paths[route_dir] = img_map
+                self.scene_meas_paths[route_dir] = meas_map
+                self.scene_valid_frames[route_dir] = sorted(valid)
 
         self.scene_names = sorted(self.scene_valid_frames.keys())
         if not self.scene_names:
-            raise ValueError("No valid bench2drive scenes found (need frame_idx + future_offset).")
+            raise ValueError("No valid bench2drive scenes found after filtering.")
+
+    def _count_fail(self, key: str) -> None:
+        self.fail_reasons[key] = self.fail_reasons.get(key, 0) + 1
+
+    def _load_gzip_json(self, path: str) -> dict:
+        with gzip.open(path, "rt") as f:
+            return json.load(f)
+
+    def _filter_routes(self, route_dirs):
+        kept = []
+        for route_dir in route_dirs:
+            result_path = osp.join(route_dir, "results.json.gz")
+            if not osp.isfile(result_path):
+                self.total_routes += 1
+                self.crashed_routes += 1
+                self._count_fail("no_results.json")
+                continue
+
+            self.total_routes += 1
+            try:
+                results_route = self._load_gzip_json(result_path)
+            except Exception:
+                self.crashed_routes += 1
+                self._count_fail("results.json_load_error")
+                continue
+
+            scores = results_route.get("scores", {})
+            score_composed = scores.get("score_composed", 0.0)
+            if score_composed < 100.0:
+                score_route = scores.get("score_route", 0.0)
+                infractions = results_route.get("infractions", {})
+                min_speed = infractions.get("min_speed_infractions", [])
+                outside = infractions.get("outside_route_lanes", [])
+                num_infractions = results_route.get("num_infractions", 0)
+                cond1 = score_route > 94.0
+                cond2 = num_infractions == (len(min_speed) + len(outside))
+                if not (cond1 and cond2):
+                    self.crashed_routes += 1
+                    self._count_fail("route_crashed")
+                    continue
+
+            kept.append(route_dir)
+        return kept
+
+    def _index_files(self, folder: str, suffix: str) -> dict:
+        if not osp.isdir(folder):
+            raise ValueError(f"Folder not found: {folder}")
+        mapping = {}
+        for path in glob.glob(osp.join(folder, f"*{suffix}")):
+            name = osp.basename(path)
+            if not name.endswith(suffix):
+                continue
+            stem = name[:-len(suffix)]
+            if not stem.isdigit():
+                continue
+            mapping[int(stem)] = path
+        return mapping
 
     def train_test_split(self, test_size=0.01, seed=42):
-        total_size = len(self.scene_names)
-        all_indices = np.arange(total_size)
         rng = np.random.default_rng(seed)
-        rng.shuffle(all_indices)
-
-        split = int(total_size * (1 - test_size))
-        train_indices = all_indices[:split]
-        val_indices = all_indices[split:]
 
         train_set = copy.copy(self)
         val_set = copy.copy(self)
 
-        train_set.scene_names = [self.scene_names[i] for i in train_indices]
-        val_set.scene_names = [self.scene_names[i] for i in val_indices]
+        train_set.scene_valid_frames = {}
+        val_set.scene_valid_frames = {}
+
+        for folder in self.scene_names:
+            frames = list(self.scene_valid_frames.get(folder, []))
+            if not frames:
+                continue
+            rng.shuffle(frames)
+            if test_size <= 0:
+                val_count = 0
+            else:
+                val_count = max(1, int(len(frames) * test_size))
+                if val_count >= len(frames):
+                    val_count = len(frames) - 1
+            val_frames = frames[:val_count]
+            train_frames = frames[val_count:]
+
+            if train_frames:
+                train_set.scene_valid_frames[folder] = sorted(train_frames)
+            if val_frames:
+                val_set.scene_valid_frames[folder] = sorted(val_frames)
+
+        train_set.scene_names = sorted(train_set.scene_valid_frames.keys())
+        val_set.scene_names = sorted(val_set.scene_valid_frames.keys())
 
         train_set.is_train = True
         val_set.is_train = False
@@ -1351,33 +1435,26 @@ class Emu3Driving_LatentActionTokenizer_raw_image_bench2drive_Dataset(Emu3SFTDat
 
         return {"train": train_set, "test": val_set}
 
-    def _resolve_image_path(self, data_path: str) -> str:
-        if osp.isabs(data_path):
-            return data_path
-        return osp.join(self.image_root, data_path)
-
-    def _get_front_image_path(self, entry: dict) -> str:
-        sensors = entry.get("sensors", {})
-        cam = sensors.get("CAM_FRONT", None)
-        if cam is None or "data_path" not in cam:
-            raise KeyError("CAM_FRONT data_path missing in bench2drive entry.")
-        return self._resolve_image_path(cam["data_path"])
-
     def load_raw_image_tensor(self, img_path: str) -> torch.Tensor:
         img = Image.open(img_path).convert("RGB")
-        img = img.resize((640, 360), resample=Image.BILINEAR)
-        img = img.crop((0, 40, 640, 360))
-        img = img.resize((640, 640), resample=Image.BILINEAR)
+        img = img.resize((512, 256), resample=Image.BILINEAR)
         arr = np.asarray(img, dtype=np.uint8)
         ten = torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0
         ten = (ten - 0.5) / 0.5
         return ten
 
-    def _compute_abs_action(self, cur_entry: dict, fut_entry: dict) -> np.ndarray:
-        cur_t = np.array(cur_entry["ego_translation"], dtype=np.float32)
-        fut_t = np.array(fut_entry["ego_translation"], dtype=np.float32)
-        dx, dy = (fut_t[:2] - cur_t[:2]).tolist()
-        dyaw = float(fut_entry["ego_yaw"] - cur_entry["ego_yaw"])
+    def _load_pose(self, meas_path: str) -> np.ndarray:
+        data = self._load_gzip_json(meas_path)
+        pos = data.get("pos_global", None)
+        theta = data.get("theta", None)
+        if pos is None or theta is None:
+            raise KeyError(f"Missing pos_global/theta in measurement: {meas_path}")
+        return np.array([pos[0], pos[1], theta], dtype=np.float32)
+
+    def _compute_abs_action(self, cur_pose: np.ndarray, fut_pose: np.ndarray) -> np.ndarray:
+        dx = float(fut_pose[0] - cur_pose[0])
+        dy = float(fut_pose[1] - cur_pose[1])
+        dyaw = float(fut_pose[2] - cur_pose[2])
         return np.array([dx, dy, dyaw], dtype=np.float32)
 
     def __len__(self):
@@ -1395,20 +1472,21 @@ class Emu3Driving_LatentActionTokenizer_raw_image_bench2drive_Dataset(Emu3SFTDat
             cur_pos = min(self.cur_idx, len(valid_frames) - 1)
             cur_frame_idx = valid_frames[cur_pos]
 
-        cur_entry = self.scene_frames[scene_name][cur_frame_idx]
-        fut_entry = self.scene_frames[scene_name][cur_frame_idx + self.future_offset]
+        fut_frame_idx = cur_frame_idx + self.future_offset
 
-        img_cur_raw = self.load_raw_image_tensor(self._get_front_image_path(cur_entry))
-        img_fut_raw = self.load_raw_image_tensor(self._get_front_image_path(fut_entry))
+        img_cur_raw = self.load_raw_image_tensor(self.scene_img_paths[scene_name][cur_frame_idx])
+        img_fut_raw = self.load_raw_image_tensor(self.scene_img_paths[scene_name][fut_frame_idx])
 
-        abs_fut_action = self._compute_abs_action(cur_entry, fut_entry)
+        cur_pose = self._load_pose(self.scene_meas_paths[scene_name][cur_frame_idx])
+        fut_pose = self._load_pose(self.scene_meas_paths[scene_name][fut_frame_idx])
+        abs_fut_action = self._compute_abs_action(cur_pose, fut_pose)
 
         sample = {
             "input_ids": torch.tensor([0]),
             "img_cur_raw": img_cur_raw,
             "img_fut_raw": img_fut_raw,
             "fut_action": torch.tensor(abs_fut_action, dtype=torch.float32),
-            "abs_fut_action": torch.tensor(abs_fut_action, dtype=torch.float32)
+            "abs_fut_action": torch.tensor(abs_fut_action, dtype=torch.float32),
         }
 
         return sample

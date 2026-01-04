@@ -6,7 +6,6 @@ from typing import Optional
 import numpy as np
 import torch
 import matplotlib.pyplot as plt
-from PIL import Image
 
 from skimage.metrics import peak_signal_noise_ratio as psnr
 from skimage.metrics import structural_similarity as ssim
@@ -154,7 +153,8 @@ def visualize(o_t: np.ndarray, o_t1_gt: np.ndarray, o_t1_pred: np.ndarray,
 
 def build_dataset(args, tokenizer: Emu3Tokenizer):
     data_args = SimpleNamespace(
-        data_path=args.test_data_pkl,
+        data_path=args.data_path,
+        repo_path=args.repo_path,
         random_frame_sampling=True,
         raw_image=False,
         frames=1,
@@ -180,7 +180,6 @@ def build_dataset(args, tokenizer: Emu3Tokenizer):
         visual_token_pattern="<|visual token {token_id:0>6d}|>",
         codebook_size=32768,
         ignore_index=-100,
-        b2d_image_root=args.b2d_image_root,
         future_offset=args.future_offset,
         scene_repeat=args.scene_repeat,
         min_frame_idx=args.min_frame_idx,
@@ -201,31 +200,21 @@ def _extract_xy(fut_action: torch.Tensor):
 def _resize_for_display(img: Optional[np.ndarray]) -> Optional[np.ndarray]:
     if img is None:
         return None
-    if img.ndim != 3:
-        return img
-    h, w = img.shape[:2]
-    if h * 2 == w:
-        return img
-    target_h = w // 2
-    if target_h <= 0:
-        return img
-    img_u8 = (img * 255.0).clip(0, 255).astype(np.uint8)
-    pil = Image.fromarray(img_u8)
-    pil = pil.resize((w, target_h), resample=Image.BILINEAR)
-    return np.asarray(pil).astype(np.float32) / 255.0
+    return img
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_dir", type=str, required=True, help="Path to the trained model directory")
-    parser.add_argument("--test_data_pkl", type=str, required=True, help="Pickle file for test dataset")
+    parser.add_argument("--data_path", type=str, default=None, help="Dataset base path (will append /data/simlingo/...)")
+    parser.add_argument("--repo_path", type=str, default="", help="Optional repo base path for relative data_path")
+    parser.add_argument("--test_data_pkl", type=str, default=None, help="Deprecated; use --data_path instead")
     parser.add_argument("--output_dir", type=str, required=True, help="Output directory for visualizations")
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--cur_idx", type=int, default=0)
     parser.add_argument("--future_offset", type=int, default=5)
     parser.add_argument("--scene_repeat", type=int, default=1)
     parser.add_argument("--min_frame_idx", type=int, default=20)
-    parser.add_argument("--b2d_image_root", type=str, default="/mnt/nvme0n1p1/shuyao.shang/VLA_Emu_Huawei/b2d_data/data/bench2drive")
     parser.add_argument("--random_pair_sampling", action="store_true", help="Sample random frame per scene")
     parser.add_argument("--split_by_direction", action="store_true", help="Save into left/straight/right subfolders")
     parser.add_argument("--thresh", type=float, default=0.3, help="Threshold for left/right split on y")
@@ -233,6 +222,11 @@ def main():
     parser.add_argument("--force_vq_codes", type=str, default=None, help="Comma-separated list of VQ indices (length == num_latent_tokens)")
     parser.add_argument("--test_performance", action="store_true", help="Compute PSNR/SSIM over dataset instead of saving images")
     args = parser.parse_args()
+
+    if args.data_path is None and args.test_data_pkl is not None:
+        args.data_path = args.test_data_pkl
+    if args.data_path is None:
+        raise ValueError("--data_path is required for bench2drive inference.")
 
     device = torch.device(args.device if torch.cuda.is_available() or args.device == "cpu" else "cpu")
 

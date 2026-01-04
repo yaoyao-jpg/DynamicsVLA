@@ -25,7 +25,7 @@ else
 fi
 
 
-DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg.pkl"
+DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg_dual_codebook.pkl"
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 
 use_fut_num=2
@@ -80,32 +80,28 @@ torchrun \
     --gradient_checkpointing True \
     --gradient_accumulation_steps 1 \
     --save_strategy no \
-    --save_steps 20000000 \
     --apply_loss_on_only_vision True \
     --apply_loss_on_only_action False \
     --actions True \
     --use_gripper False \
     --driving True \
     --eval_strategy no \
-    --eval_steps 40000000 \
-    --per_device_eval_batch_size 4 \
-    --eval_accumulation_steps 1 \
     --use_previous_actions True \
     --report_to tensorboard \
 
 
  # inference
-  torchrun --nproc_per_node=${NGPUS} \
-       --master_port=${MASTER_PORT} \
-       --master_addr=${MASTER_ADDR} \
-       inference/inference_navsim_base_vava.py \
-       --emu_hub logs/${EXP_NAME} \
-       --output_dir logs/${EXP_NAME}/json_output \
-       --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg.pkl \
-       --data_type ${DATA_TYPE} \
-       --num_latent_tokens ${num_latent_tokens} \
-       --use_fut_num ${use_fut_num} \
-       --dyna_latent_size ${dyna_latent_size} \
+torchrun --nproc_per_node=${NGPUS} \
+     --master_port=${MASTER_PORT} \
+     --master_addr=${MASTER_ADDR} \
+     inference/inference_navsim_base_vava.py \
+     --emu_hub logs/${EXP_NAME} \
+     --output_dir logs/${EXP_NAME}/json_output \
+     --train_meta_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg_dual_codebook.pkl \
+     --data_type ${DATA_TYPE} \
+     --num_latent_tokens ${num_latent_tokens} \
+     --use_fut_num ${use_fut_num} \
+     --dyna_latent_size ${dyna_latent_size} \
 
 
  # NAVSIM metric
