@@ -14,7 +14,7 @@ DATA_DIR='/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei'
 
 DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_token.pkl"
 BEV_ROOT="${DATA_DIR}/data/navsim/BEV_maps"
-EXP_NAME=train_navsim_lat_200k_size_128_num_8_w_bev_reg_dual_codebook
+EXP_NAME=train_navsim_lat_200k_size_128_num_8_w_bev_reg_bs64_300k
 DATA_TYPE=image
 
 export PYTHONPATH=$(pwd)
@@ -42,7 +42,7 @@ torchrun \
   --data_path ${DATAPATH} \
   --data_type ${DATA_TYPE} \
   --bev_root ${BEV_ROOT} \
-  --max_steps 200000 \
+  --max_steps 300000 \
   --dataloader_num_workers 12 \
   --lr_scheduler_type cosine \
   --warmup_steps 1000 \
@@ -71,7 +71,7 @@ LAT_PATH=${CODE_DIR}/logs/${EXP_NAME}
 IMAGES_ROOT=/mnt/vdb1/weisong.liu/data/nuplan/images
 
 INPUT=${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_token.pkl
-OUTPUT=${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg_dual_codebook.pkl
+OUTPUT=${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg_bs64_300k.pkl
 
 torchrun --nproc_per_node=${NGPUS} \
   tools/pickle_gen/dyn_lat_navsim_pickle_gen_4s.py \
@@ -82,7 +82,7 @@ torchrun --nproc_per_node=${NGPUS} \
   --device cuda
 
 INPUT=${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_token.pkl
-OUTPUT=${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg_dual_codebook.pkl
+OUTPUT=${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg_bs64_300k.pkl
 
 torchrun --nproc_per_node=${NGPUS} \
   tools/pickle_gen/dyn_lat_navsim_pickle_gen_4s.py \
@@ -94,7 +94,7 @@ torchrun --nproc_per_node=${NGPUS} \
 
 # Inference
 
-#if [ "$DATA_TYPE" == "bev" ]; then
+if [ "$DATA_TYPE" == "bev" ]; then
 #   python inference/inference_lat_bev.py \
 #     --model_dir logs/${EXP_NAME} \
 #     --test_data_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_token.pkl \
@@ -105,7 +105,7 @@ torchrun --nproc_per_node=${NGPUS} \
 #  #   --force_vq_codes "117,0,46,24,12,13,40,23" \
 #  #   --test_performance \
 #else
-#  python inference/inference_lat_bev.py \
+#  python inference/inference_lat_image.py \
 #     --model_dir logs/${EXP_NAME} \
 #     --test_data_pkl ${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_test_pre_1s_w_token.pkl \
 #     --output_dir logs/${EXP_NAME}/vis_recon_test \

@@ -1202,7 +1202,10 @@ class Emu3Driving_LatentActionTokenizer_raw_image_Dataset(Emu3SFTDataset):
     def __len__(self):
         if self.use_nuplan_data:
             return len(self.indices) * 200
-        return len(self.indices) * 10
+        if self.is_train:
+            return len(self.indices) * 10
+        else:
+            return len(self.indices)
 
     def __getitem__(self, index: int):
         len_data = len(self.indices)

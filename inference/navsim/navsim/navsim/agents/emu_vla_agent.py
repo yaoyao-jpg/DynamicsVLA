@@ -96,23 +96,23 @@ class EmuVLAAgent(AbstractAgent):
         agent_trajectory = Trajectory(abs_action) #pose: np [8, 3]
 
         ################ For visualization ################
-        # human_trajectory = scene.get_future_trajectory(self._trajectory_sampling.num_poses)
-        # scene_token = scene.scene_metadata.initial_token
-        #
-        # from navsim.visualization.bev import add_configured_bev_on_ax, add_trajectory_to_bev_ax
-        # from navsim.visualization.plots import BEV_PLOT_CONFIG, TRAJECTORY_CONFIG, configure_bev_ax, configure_ax
-        # import matplotlib.pyplot as plt
-        #
-        # frame_idx = scene.scene_metadata.num_history_frames - 1  # current frame
-        # fig, ax = plt.subplots(1, 1, figsize=BEV_PLOT_CONFIG["figure_size"])
-        # add_configured_bev_on_ax(ax, scene.map_api, scene.frames[frame_idx])
-        # add_trajectory_to_bev_ax(ax, human_trajectory, TRAJECTORY_CONFIG["human"])
-        # add_trajectory_to_bev_ax(ax, agent_trajectory, TRAJECTORY_CONFIG["agent"])
-        # configure_bev_ax(ax)
-        # configure_ax(ax)
-        # # save fig
-        # fig.savefig(f'{experiment_path}/{scene_token}.png')
-        # plt.clf()
+        human_trajectory = scene.get_future_trajectory(self._trajectory_sampling.num_poses)
+        scene_token = scene.scene_metadata.initial_token
+
+        from navsim.visualization.bev import add_configured_bev_on_ax, add_trajectory_to_bev_ax
+        from navsim.visualization.plots import BEV_PLOT_CONFIG, TRAJECTORY_CONFIG, configure_bev_ax, configure_ax
+        import matplotlib.pyplot as plt
+
+        frame_idx = scene.scene_metadata.num_history_frames - 1  # current frame
+        fig, ax = plt.subplots(1, 1, figsize=BEV_PLOT_CONFIG["figure_size"])
+        add_configured_bev_on_ax(ax, scene.map_api, scene.frames[frame_idx])
+        add_trajectory_to_bev_ax(ax, human_trajectory, TRAJECTORY_CONFIG["human"])
+        add_trajectory_to_bev_ax(ax, agent_trajectory, TRAJECTORY_CONFIG["agent"])
+        configure_bev_ax(ax)
+        configure_ax(ax)
+        # save fig
+        fig.savefig(f'{experiment_path}/{scene_token}.png')
+        plt.clf()
 
         return agent_trajectory
 

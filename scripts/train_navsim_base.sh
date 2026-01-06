@@ -33,7 +33,7 @@ use_fut_num=2
 num_latent_tokens=8
 dyna_latent_size=128
 
-EXP_NAME=train_navsim_base_2dyna_${use_fut_num}s_size_${dyna_latent_size}_num_${num_latent_tokens}_w_bev_reg_w_dual_query
+EXP_NAME=train_navsim_base_2dyna_${use_fut_num}s_size_${dyna_latent_size}_num_${num_latent_tokens}_w_bev_reg_w_dual_query_latbs64
 DATA_TYPE=navsim_2dyna_query
 
 export PYTHONPATH=$(pwd)

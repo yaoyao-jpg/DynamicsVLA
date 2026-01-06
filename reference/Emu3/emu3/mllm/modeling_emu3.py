@@ -5661,7 +5661,7 @@ class Emu3LatentActionTokenizer_raw_image_based(Emu3PreTrainedModel):
             nn.SiLU(),
             nn.Linear(hidden, self.vq_embed_dim),
         )
-        self.vector_quantizer = LATVectorQuantizerSplitHalf(
+        self.vector_quantizer = LATVectorQuantizer(
             n_e=self.vq_codebook_size, e_dim=self.vq_embed_dim, beta=self.vq_beta
         )
         self.vq_up_resampler = nn.Sequential(
