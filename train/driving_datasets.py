@@ -2745,8 +2745,7 @@ class Emu3Driving_Navsim_2VDynA_Dataset(Emu3Driving_Navsim_2VA_Dataset):
 
     基于 Emu3Driving_Navsim_2VA_Dataset，将两段 VA 扩展为 2 段 V-Dyn-A：
 
-        1) Image, Pre_Action, <boa>, pre_action_ids, <eoa>
-        2) Image, Pre_Action, <bod>, dyn_id, <eod>, <boa>, action_ids, <eoa>
+        1) Image, Pre_Action, <boa>, pre_action_ids, <eoa>  2) Image, Pre_Action, <bod>, dyn_id, <eod>, <boa>, action_ids, <eoa>
 
     其中 label 只对第 2 段的 [<bod>, dyn_id, <eod>, <boa>, action_ids, <eoa>] 生效。
     动态码来自 Navsim pickle 中的 `dyn_lat` 字段，形状均为 (Q,)。

@@ -25,7 +25,7 @@ else
 fi
 
 
-DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg_dual_codebook.pkl"
+DATAPATH="${DATA_DIR}/data/navsim/processed_data/meta/navsim_emu_vla_256_144_trainval_pre_1s_w_navsim_lat_4s_size_128_num_8_w_bev_reg.pkl"
 ACTION_TOKENIZER_PATH="${DATA_DIR}/pretrained_models/fast"
 
 use_fut_num=2
