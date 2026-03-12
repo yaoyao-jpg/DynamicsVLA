@@ -1,4 +1,4 @@
-## DynVLA: Learning World Dynamics for Action Reasoning in Autonomous Driving
+# DynVLA: Learning World Dynamics for Action Reasoning in Autonomous Driving
 
 <div align="center">
 
