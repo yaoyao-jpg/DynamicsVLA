@@ -3,14 +3,11 @@ warnings.filterwarnings("ignore")
 
 import os
 import os.path as osp
-import pathlib
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple
 
 import torch
 import transformers as tf
-from torch.utils.data import Subset
-from transformers.trainer_utils import IntervalStrategy
 
 # Local imports (dataset + tokenizer)
 import sys
@@ -20,13 +17,11 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 
-from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig # noqa: E402
-from emu3.mllm.modeling_emu3 import Emu3LatentActionTokenizer_raw_image_based, Emu3LatentActionTokenizer_bev_based, Emu3LatentActionTokenizer_raw_video_based
+from emu3.mllm import Emu3Config, Emu3Tokenizer # noqa: E402
+from emu3.mllm.modeling_emu3 import Emu3LatentActionTokenizer_raw_image_based
 
 from driving_datasets import (
-    Emu3Driving_LatentActionTokenizer_raw_image_Dataset,
-    Emu3Driving_LatentActionTokenizer_raw_video_Dataset,
-    Emu3Driving_LatentActionTokenizer_bev_Dataset,
+    Emu3Driving_LatentActionTokenizer_raw_image_Dataset
 )  # noqa: E402
 
 
@@ -58,7 +53,7 @@ class LATTrainer(tf.Trainer):
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         loss = super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
-        m = getattr(model, "module", model)  # 兼容 DDP/AMP/FS
+        m = getattr(model, "module", model)  # Compatible with DDP/AMP/FS
         logs = getattr(m, "_last_logs", None)
         if logs:
             for k, v in logs.items():
@@ -76,13 +71,11 @@ class LATTrainer(tf.Trainer):
         return loss
 
 
-    # 关键：评估阶段也强制使用 compute_loss，即使没有 labels
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
         model.eval()
         with torch.no_grad():
             loss, outputs = self.compute_loss(model, inputs, return_outputs=True)
 
-        # 记录模型内部日志用于聚合
         logs = getattr(model, "_last_logs", None)
         if logs:
             for k, v in logs.items():
@@ -95,7 +88,6 @@ class LATTrainer(tf.Trainer):
         if prediction_loss_only:
             return loss, None, None
 
-        # 可选：如果模型有 logits 就拿出来；没有就返回 None
         logits = None
         if isinstance(outputs, dict) and "logits" in outputs:
             logits = outputs["logits"]
@@ -128,42 +120,12 @@ class ModelArguments:
 
 @dataclass
 class DataArguments:
-    """Arguments specific to data and dataset construction."""
+    """Arguments specific to LAT dataset construction."""
     data_path: Optional[str] = field(default=None)
-    null_prompt_prob: float = field(default=0.05)
-    apply_loss_on_only_vision: bool = field(default=True)
-    apply_loss_on_only_text: bool = field(default=False)
-    apply_loss_on_only_action: bool = field(default=False)
-    ignore_index: int = field(default=-100)
-    visual_token_pattern: str = field(default="<|visual token {token_id:0>6d}|>")
-    codebook_size: Optional[int] = field(default=32768)
-    frames: int = field(default=1)
-    VL: bool = field(default=False)
-    actions: bool = field(default=False)
-    actions_format: str = field(default="openvla")
-    action_frames: int = field(default=8)
-    use_gripper: bool = field(default=False)
-    action_tokenizer_path: Optional[str] = field(default=None)
-    video_format: str = field(default=None)
-    random_frame_sampling: bool = field(default=True)
-    raw_image: bool = field(default=False)
-    post_training: bool = field(default=False)
-    datasets_weight: bool = field(default=False)
-    without_text: bool = field(default=False)
-    real_robot: bool = field(default=False)
-    driving: bool = field(default=False)
-    use_previous_actions: bool = field(default=False)
-    use_only_lidar: bool = field(default=False)
-    use_lidar_and_image: bool = field(default=False)
-    use_flip: bool = field(default=False)
+    raw_image_root: Optional[str] = field(default="data/nuplan/images")
     cur_frame_idx: int = field(default=3)
-    action_dim: int = field(default=3)  # Action dimension for Pi0 model
-    pre_action_frames: int = field(default=3)
-    is_train: bool = field(default=True)
-    data_type: str = field(default="image")
-    bev_root: Optional[str] = field(default="/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/BEV_maps")
+    bev_root: Optional[str] = field(default="data/navsim/BEV_maps")
     bev_future_offset: int = field(default=2)
-    bev_num_classes: int = field(default=7)
 
 
 @dataclass
@@ -182,15 +144,10 @@ class TrainingArguments(tf.TrainingArguments):
 
 
 def get_dataset(data_args: DataArguments, tokenizer: Emu3Tokenizer):
-    if data_args.data_type == "video":
-        return Emu3Driving_LatentActionTokenizer_raw_video_Dataset(data_args, tokenizer=tokenizer)
-    if data_args.data_type == "bev":
-        return Emu3Driving_LatentActionTokenizer_bev_Dataset(data_args, tokenizer=tokenizer)
-    else:
-        return Emu3Driving_LatentActionTokenizer_raw_image_Dataset(data_args, tokenizer=tokenizer)
+    return Emu3Driving_LatentActionTokenizer_raw_image_Dataset(data_args, tokenizer=tokenizer)
 
 
-def get_dataset_split(full_dataset, test_size: float = 0.01, seed: int = 42) -> Tuple[Subset, Subset]:
+def get_dataset_split(full_dataset, test_size: float = 0.01, seed: int = 42) -> Tuple[object, object]:
     if hasattr(full_dataset, "train_test_split"):
         split = full_dataset.train_test_split(test_size=test_size, seed=seed)
         return split["train"], split["test"]
@@ -208,16 +165,10 @@ def update_configs(model_config, args, fields):
         cross_update(model_config, args, f)
 
 def load_model(
-    data_args: DataArguments,
     model_config: Emu3Config,
     bev_model_config: Optional[Emu3Config] = None,
 ) -> Emu3LatentActionTokenizer_raw_image_based:
-    if data_args.data_type == "video":
-        return Emu3LatentActionTokenizer_raw_video_based(config=model_config)
-    elif data_args.data_type == "bev":
-        return Emu3LatentActionTokenizer_bev_based(config=bev_model_config)
-    else:
-        return Emu3LatentActionTokenizer_raw_image_based(config=model_config, bev_aux_config=bev_model_config)
+    return Emu3LatentActionTokenizer_raw_image_based(config=model_config, bev_aux_config=bev_model_config)
 
 
 def train():
@@ -227,6 +178,7 @@ def train():
 
     # Logging directory configuration
     os.environ["WANDB_DIR"] = osp.join(training_args.output_dir, "wandb")
+    data_args.seed = training_args.seed
 
     # Load tokenizer
     tokenizer = Emu3Tokenizer.from_pretrained(
@@ -252,12 +204,11 @@ def train():
 
     # Update selected fields from training args/data args
     update_configs(model_config, training_args, ["image_area", "max_position_embeddings"])
-    model_config.ignore_index = getattr(data_args, "ignore_index", -100)
     if training_args.bf16:
         model_config.torch_dtype = torch.bfloat16
 
     # Instantiate model
-    model = load_model(data_args, model_config, bev_model_config=bev_model_config)
+    model = load_model(model_config, bev_model_config=bev_model_config)
 
     # Trainer setup (logs ce_loss, vq_loss, total_loss per optimizer step)
     trainer = LATTrainer(

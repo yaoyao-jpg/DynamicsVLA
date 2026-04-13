@@ -3,7 +3,6 @@ import os.path as osp
 import torch
 from dataclasses import dataclass, field
 from typing import Optional, List
-import pathlib
 import transformers as tf
 from driving_datasets import Emu3SFTDataset
 import sys
@@ -116,11 +115,7 @@ def train():
         tokenizer=tokenizer,  # Pass tokenizer to trainer
     )
 
-    # Check if resuming from checkpoint
-    if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
-        trainer.train(resume_from_checkpoint=True)
-    else:
-        trainer.train()
+    trainer.train()
 
     # Save model and training state
     trainer.save_state()

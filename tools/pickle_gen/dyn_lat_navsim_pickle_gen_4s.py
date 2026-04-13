@@ -165,7 +165,7 @@ def process_scene(
     dyn_9_11 = _compute_pair(9, 11)
     dyn = np.concatenate([dyn_3_5, dyn_5_7, dyn_7_9, dyn_9_11], axis=0)
 
-    # 确保两个里面都不存在-1了
+    # Make sure neither result contains -1.
     assert (pre_dyn != -1).all(), f"pre_dyn_lat is -1: {pre_dyn}"
     assert (dyn != -1).all(), f"dyn_lat is -1: {dyn}"
 
@@ -303,4 +303,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

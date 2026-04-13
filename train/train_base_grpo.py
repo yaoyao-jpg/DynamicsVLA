@@ -19,7 +19,7 @@ import torch
 from transformers import HfArgumentParser, AutoProcessor
 from trl import GRPOTrainer, GRPOConfig
 
-from driving_datasets import Emu3Driving_Navsim_2VA_GRPO_Dataset, Emu3Driving_Navsim_2VDynA_Query_GRPO_Dataset
+from driving_datasets import Emu3Driving_Navsim_2VDynA_Query_GRPO_Dataset
 
 import sys
 
@@ -29,7 +29,7 @@ parent_dir = os.path.dirname(current_dir)
 sys.path.append(os.path.join(parent_dir, "reference", "Emu3"))
 
 from emu3.mllm import Emu3Tokenizer, Emu3Base, Emu3BaseQuery, Emu3MoEConfig
-from emu3.mllm.modeling_emu3 import Emu3AutoRegressive_GRPO, ActionIDConstraintLogitsProcessor
+from emu3.mllm.modeling_emu3 import ActionIDConstraintLogitsProcessor
 from transformers.generation.logits_process import LogitsProcessorList
 from transformers.generation.logits_process import LogitsProcessor
 
@@ -141,7 +141,7 @@ class TrainingArguments(GRPOConfig):
             "must be a value between 0.0 and 1.0. Typical values are in the 0.01-0.2 range."
         },
     )
-    # reward相关
+    # Reward-related settings
     scale_rewards: str = field(
         default="none",
         metadata={
@@ -340,39 +340,6 @@ class NavsimPDMReward:
         self.scorer = PDMScorer(sampling, PDMScorerConfig())
         self.cache_dict = {}
 
-        self.show_case = False
-        if self.show_case:
-            import os
-            os.environ["NUPLAN_MAP_VERSION"] = "nuplan-maps-v1.0"
-            os.environ["NUPLAN_MAPS_ROOT"] = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim/maps"
-            os.environ["NAVSIM_EXP_ROOT"] = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/exp"
-            os.environ["NAVSIM_DEVKIT_ROOT"] = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/inference/navsim/navsim"
-            os.environ["OPENSCENE_DATA_ROOT"] = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/data/navsim"
-            from hydra.core.global_hydra import GlobalHydra
-            GlobalHydra.instance().clear()
-            from pathlib import Path
-            import hydra
-            from hydra.utils import instantiate
-            from hydra import initialize_config_dir, compose
-            from hydra.utils import instantiate
-            from navsim.common.dataloader import SceneLoader
-            from navsim.common.dataclasses import SceneFilter, SensorConfig
-
-            SPLIT = "trainval"
-            FILTER = "navtrain"
-            config_dir = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei/inference/navsim/navsim/navsim/planning/script/config/common/train_test_split/scene_filter"
-            with initialize_config_dir(config_dir=config_dir, version_base=None):
-                cfg = compose(config_name=FILTER)  # FILTER = "navtrain"
-            scene_filter = instantiate(cfg)
-            openscene_data_root = Path(os.getenv("OPENSCENE_DATA_ROOT"))
-
-            self.scene_loader = SceneLoader(
-                openscene_data_root / f"navsim_logs/{SPLIT}",
-                openscene_data_root / f"sensor_blobs/{SPLIT}",
-                scene_filter,
-                sensor_config=SensorConfig.build_all_sensors(),
-            )
-
     @staticmethod
     def _relative_to_absolute_se2(rel_traj: torch.Tensor) -> torch.Tensor:
         """
@@ -410,13 +377,14 @@ class NavsimPDMReward:
             ids = ids.tolist()
         ids = [int(t) for t in ids]
 
-        # 必须从 <boa> 后开始读取 action 段，否则认为无效
+        # The action segment must start after <boa>; otherwise treat it as invalid.
         if self.boa_id in ids:
             start_idx = ids.index(self.boa_id) + 1
         else:
             return None
 
-        # 只收集 action vocab 区间内的 token，遇到 <eoa> 或达到上限就停
+        # Collect tokens only from the action vocab range, and stop at <eoa>
+        # or once the maximum length is reached.
         action_band = []
         for t in ids[start_idx:]:
             if t == self.eoa_id:
@@ -451,45 +419,9 @@ class NavsimPDMReward:
         self.cache_dict[token_hex] = cache
         return cache
 
-    def _save_token_trajectories_2x2(self, tok, traj_rew_list, experiment_path):
-        """
-        将同一个 token 的最多 4 条轨迹按 2x2 画在一张图里并保存。
-        traj_rew_list: List[(traj_np or None, reward)]
-        """
-
-        # scene / human trajectory
-        scene = self.scene_loader.get_scene_from_token(tok)
-        trajectory_sampling = TrajectorySampling(time_horizon=4, interval_length=0.5)
-        human_trajectory = scene.get_future_trajectory(trajectory_sampling.num_poses)
-
-        frame_idx = scene.scene_metadata.num_history_frames - 1
-        scene_token = scene.scene_metadata.initial_token
-
-        # 2x2 子图
-        base_w, base_h = BEV_PLOT_CONFIG["figure_size"]
-        fig, axes = plt.subplots(2, 2, figsize=(base_w * 2, base_h * 2))
-        axes = axes.flatten()
-
-        # 取前 4 条（不足 4 条就少画几格）
-        to_plot = traj_rew_list[:4]
-
-        for i, ax in enumerate(axes):
-            traj_np, rew = to_plot[i]
-            add_configured_bev_on_ax(ax, scene.map_api, scene.frames[frame_idx])
-            add_trajectory_to_bev_ax(ax, human_trajectory, TRAJECTORY_CONFIG["human"])
-            agent_traj = Trajectory(traj_np)
-            add_trajectory_to_bev_ax(ax, agent_traj, TRAJECTORY_CONFIG["agent"])
-            configure_bev_ax(ax)
-            configure_ax(ax)
-            ax.set_title(f"reward={rew:.4f}")
-
-        out_path = os.path.join(experiment_path, f"{scene_token}.png")
-        fig.savefig(out_path, dpi=200, bbox_inches="tight")
-        plt.close(fig)
-
     def __call__(self, prompts, completions, completion_ids, token, **kwargs):
         rewards = []
-        # 按 token 收集 (traj_np, reward)
+        # Collect (traj_np, reward) by token
         traj_reward_by_tok = defaultdict(list)
         for ids, tok in zip(completion_ids, token):
             traj_world = self._decode_completion(ids)
@@ -512,24 +444,6 @@ class NavsimPDMReward:
             rew = float(asdict(pdm_result)["score"])
             rewards.append(rew)
             traj_reward_by_tok[tok].append((traj_np, rew))
-
-        # for tok, traj_rew_list in traj_reward_by_tok.items():
-        #     rews = [r for (_, r) in traj_rew_list]
-        #     print(f"{tok}:{rews}")
-
-        # 2) show：把某个 token 的 4 条轨迹按 2x2 保存到一张图
-        if self.show_case:
-            experiment_path = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei/vis_case"
-            for tok, traj_rew_list in traj_reward_by_tok.items():
-                rews = [r for (_, r) in traj_rew_list]
-                print(f"{tok}:{rews}")
-                if len(rews) == 0 or max(rews) != 0.0:
-                    continue
-                self._save_token_trajectories_2x2(
-                    tok=tok,
-                    traj_rew_list=traj_rew_list,
-                    experiment_path=experiment_path,
-                )
 
         return rewards
 
@@ -567,11 +481,11 @@ class NavsimFormatReward:
             ids = list(completion_ids)
         ids = [int(t) for t in ids]
 
-        # 去掉末尾 PAD，避免 <eoa> 判断被 padding 干扰
+        # Remove trailing PAD tokens so padding does not interfere with <eoa> detection.
         while len(ids) > 0 and ids[-1] == self.pad_id:
             ids.pop()
 
-        # 结构：dyn_tokens * N + <eod> + <boa> + ... + <eoa>
+        # Expected structure: dyn_tokens * N + <eod> + <boa> + ... + <eoa>
         if len(ids) < self.expected_dyn_tokens + 3:
             return 0.0
         if ids[-1] != self.eoa_id:
@@ -584,7 +498,7 @@ class NavsimFormatReward:
         if eod_idx + 1 >= len(ids) or ids[eod_idx + 1] != self.boa_id:
             return 0.0
 
-        # 动态 token 必须全部落在动态 vocab 区间内
+        # All dynamic tokens must fall inside the dynamic vocab range.
         dyn_ids = ids[:eod_idx]
         for t in dyn_ids:
             if t < self.dynamic_start or t > self.dynamic_end:
@@ -600,10 +514,7 @@ class NavsimFormatReward:
 
 
 def get_dataset_split(data_args, tokenizer):
-    if data_args.data_type == "navsim_2dyna_query":
-        full_dataset = Emu3Driving_Navsim_2VDynA_Query_GRPO_Dataset(data_args, tokenizer=tokenizer)
-    else:
-        full_dataset = Emu3Driving_Navsim_2VA_GRPO_Dataset(data_args, tokenizer=tokenizer)
+    full_dataset = Emu3Driving_Navsim_2VDynA_Query_GRPO_Dataset(data_args, tokenizer=tokenizer)
     split = full_dataset.train_test_split(test_size=0.01, seed=42)
     return split["train"], split["test"]
 
@@ -634,7 +545,7 @@ def train():
         padding_side="left",
         use_fast=False,
     )
-    # 让后续 tokenizer(...) 默认不再返回 token_type_ids
+    # Make tokenizer(...) stop returning token_type_ids by default.
     if hasattr(tokenizer, "model_input_names") and "token_type_ids" in tokenizer.model_input_names:
         tokenizer.model_input_names.remove("token_type_ids")
 
@@ -650,8 +561,6 @@ def train():
         model.use_bev_loss = False
     if hasattr(model, "use_lat_loss"):
         model.use_lat_loss = False
-    if hasattr(model, "use_img_loss"):
-        model.use_img_loss = False
 
     # Action processor for vocab band / logits constraint
     action_proc = AutoProcessor.from_pretrained(data_args.action_tokenizer_path, trust_remote_code=True)
@@ -673,17 +582,17 @@ def train():
 
         eoa_id = getattr(tokenizer, "eoa_token_id", tokenizer.encode(tokenizer.eoa_token)[0])
 
-        # ====== 语法约束所需 token ids ======
+        # ====== Token ids required for grammar constraints ======
         bod_id = getattr(tokenizer, "bod_token_id", tokenizer.encode(tokenizer.bod_token)[0])
         eod_id = getattr(tokenizer, "eod_token_id", tokenizer.encode(tokenizer.eod_token)[0])
         boa_id = getattr(tokenizer, "boa_token_id", tokenizer.encode(tokenizer.boa_token)[0])
 
-        # ====== action/dyn vocab band（与你现有映射保持一致）=====
+        # ====== Action/dynamic vocab bands (kept consistent with the existing mapping) ======
         action_start = int(last_vocab_idx - V + 1)
         action_end = int(last_vocab_idx)
 
-        expected_dyn_tokens = int(data_args.num_latent_tokens * data_args.use_fut_num)  # 你这里就是 16
-        dyn_size = int(data_args.dyna_latent_size)  # 你这里是 128
+        expected_dyn_tokens = int(data_args.num_latent_tokens * data_args.use_fut_num)  # 16 here
+        dyn_size = int(data_args.dyna_latent_size)  # 128 here
         dyn_end = action_start - 1
         dyn_start = dyn_end - dyn_size + 1
 
@@ -720,18 +629,7 @@ def train():
     )
     reward_funcs = [pdm_reward_fn]
 
-    # if data_args.data_type == "navsim_2dyna_query":
-    #     format_reward_fn = NavsimFormatReward(
-    #         tokenizer=tokenizer,
-    #         action_tokenizer_path=data_args.action_tokenizer_path,
-    #         dynamic_vocab_size=data_args.dyna_latent_size,
-    #         expected_dyn_tokens=expected_dyn_tokens,
-    #     )
-    #     reward_funcs.append(format_reward_fn)
-    #     if training_args.reward_weights is None:
-    #         training_args.reward_weights = [1.0, data_args.format_reward_weight]
-
-    # TRL 需要 __name__
+    # TRL expects reward callables to define __name__
     for rf in reward_funcs:
         rf.__name__ = rf.__class__.__name__
 
@@ -742,38 +640,31 @@ def train():
     training_args.generation_kwargs = gen_kwargs
 
     def _generate_with_action_constraint(self, *args, logits_processor=None, **kwargs):
-        # 兼容用户传入 / TRL 未来可能传入 logits_processor
+        # Support both the currently passed logits_processor and any future
+        # logits_processor provided by TRL.
         lp = LogitsProcessorList()
         if logits_processor is not None:
-            # logits_processor 可能是 list 或 LogitsProcessorList
+            # logits_processor may be either a list or a LogitsProcessorList.
             lp = LogitsProcessorList(list(logits_processor))
-
-        if data_args.data_type == "navsim_2dyna_query":
-            lp.append(
-                NavsimDynActionGrammarLogitsProcessor(
-                    bod_id=bod_id,
-                    eod_id=eod_id,
-                    boa_id=boa_id,
-                    eoa_id=eoa_id,
-                    dyn_start=dyn_start,
-                    dyn_end=dyn_end,
-                    action_start=action_start,
-                    action_end=action_end,
-                    expected_dyn_tokens=expected_dyn_tokens,
-                    max_action_tokens=data_args.max_action_tokens,
-                    min_action_tokens=3,
-                )
+        lp.append(
+            NavsimDynActionGrammarLogitsProcessor(
+                bod_id=bod_id,
+                eod_id=eod_id,
+                boa_id=boa_id,
+                eoa_id=eoa_id,
+                dyn_start=dyn_start,
+                dyn_end=dyn_end,
+                action_start=action_start,
+                action_end=action_end,
+                expected_dyn_tokens=expected_dyn_tokens,
+                max_action_tokens=data_args.max_action_tokens,
+                min_action_tokens=3,
             )
-        else:
-            # 非 query 任务：保留你原来的 action-only 约束（可选）
-            start_id = int(last_vocab_idx - V + 1)
-            end_id = int(last_vocab_idx + 1)
-            allowed_ids = list(range(start_id, end_id)) + [eoa_id]
-            lp.append(ActionIDConstraintLogitsProcessor(allowed_ids))
+        )
 
         return type(self).generate(self, *args, logits_processor=lp, **kwargs)
 
-    # 绑定到当前 model 实例
+    # Bind to the current model instance
     model.generate = MethodType(_generate_with_action_constraint, model)
 
     min_completion = data_args.max_action_tokens
@@ -794,10 +685,7 @@ def train():
         processing_class=tokenizer,
     )
 
-    if list(pathlib.Path(training_args.output_dir).glob("checkpoint-*")):
-        trainer.train(resume_from_checkpoint=True)
-    else:
-        trainer.train()
+    trainer.train()
 
     trainer.save_state()
     if torch.cuda.is_available():

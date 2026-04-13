@@ -8,10 +8,17 @@ from torch.utils.data.distributed import DistributedSampler
 from transformers import GenerationConfig, AutoProcessor, LogitsProcessor
 
 
-# project_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
-# data_root = "/sda1/shuyao_shang/VLA_Emu_Huawei"
-project_root = "/mnt/nvme0n1p1/shuyao_shang/VLA_Emu_Huawei"
-data_root = "/mnt/nvme0n1p1/yingyan.li/repo/VLA_Emu_Huawei"
+def _parse_root_args():
+    default_project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--project_root", type=str, default=default_project_root)
+    parser.add_argument("--data_root", type=str, default=default_project_root)
+    return parser.parse_known_args()[0]
+
+
+_ROOT_ARGS = _parse_root_args()
+project_root = _ROOT_ARGS.project_root
+data_root = _ROOT_ARGS.data_root
 
 
 train_dir = os.path.join(project_root, "train")
@@ -26,7 +33,7 @@ if emu3_path not in sys.path:
 from emu3.mllm import Emu3Config, Emu3Tokenizer, Emu3ForCausalLM, Emu3Base, Emu3MoEConfig
 from emu3.mllm.modeling_emu3 import Emu3Base, Emu3BaseQuery
 from train_base import DataArguments
-from driving_datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VA_Query_Dataset, Emu3Driving_Navsim_2VDynA_Dataset, Emu3Driving_Navsim_2VDynA_Query_Dataset
+from driving_datasets import Emu3Driving_Navsim_2VA_Dataset, Emu3Driving_Navsim_2VDynA_Query_Dataset
 
 
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):
@@ -97,7 +104,8 @@ class NavsimDynActionGrammarLogitsProcessor(LogitsProcessor):
             # locate the last <bod>
             bod_pos = (ids == self.bod_id).nonzero(as_tuple=False)
             if bod_pos.numel() == 0:
-                # 若 prompt 不含 <bod>，这里不给强行补，直接不约束
+                # If the prompt does not contain <bod>, do not force-insert it;
+                # simply skip applying this constraint.
                 continue
             last_bod = int(bod_pos[-1].item())
             after_bod = int(ids.numel() - last_bod - 1)  # tokens generated after <bod>
@@ -155,6 +163,8 @@ def parse_args():
     parser.add_argument("--emu_hub", required=True, type=str)
     parser.add_argument("--output_dir", required=True, type=str)
     parser.add_argument("--train_meta_pkl", required=True, type=str)
+    parser.add_argument("--project_root", type=str, default=project_root)
+    parser.add_argument("--data_root", type=str, default=data_root)
     parser.add_argument("--input_num_frame", type=int, default=1)
     parser.add_argument("--data_type", type=str, default="navsim_vava")
     parser.add_argument("--num_latent_tokens", type=int, default=0)
@@ -177,11 +187,11 @@ def main():
         "emu_hub": args.emu_hub,
         "output_dir": args.output_dir,
         "train_meta_pkl": args.train_meta_pkl,
-        "vq_hub": f"{data_root}/pretrained_models/Emu3-Stage1",
-        "vision_hub": f"{data_root}/pretrained_models/Emu3-VisionTokenizer",
-        "fast_tokenizer": f"{data_root}/pretrained_models/fast",
-        "norm_config": f"{data_root}/configs/normalizer_navsim_trainval/norm_stats.json",
-        "token_yaml": f"{data_root}/data/navsim/processed_data/scene_files/scene_filter/navtest.yaml",
+        "vq_hub": f"{args.data_root}/pretrained_models/Emu3-Stage1",
+        "vision_hub": f"{args.data_root}/pretrained_models/Emu3-VisionTokenizer",
+        "fast_tokenizer": f"{args.data_root}/pretrained_models/fast",
+        "norm_config": f"{args.data_root}/configs/normalizer_navsim_trainval/norm_stats.json",
+        "token_yaml": f"{args.data_root}/data/navsim/processed_data/scene_files/scene_filter/navtest.yaml",
     }
 
     action_predict_frame = 8
@@ -254,7 +264,7 @@ def main():
     eod_token_id = tokenizer.encode(tokenizer.eod_token)[0]
     eoa_token_id = tokenizer.encode(tokenizer.eoa_token)[0]
 
-    # vocab bands (与你训练时的 band 逻辑一致)
+    # Vocab bands, kept consistent with the band logic used during training
     action_start = last_token_id - V + 1
     action_end = last_token_id
     dyn_end = action_start - 1
@@ -263,7 +273,8 @@ def main():
     expected_dyn_tokens = int(args.num_latent_tokens * args.use_fut_num)
 
     if "dyn" in data_args.data_type:
-        # 分阶段语法约束：dyn固定长度 + <eod><boa> + action变长 + <eoa>
+        # Staged grammar constraint: fixed-length dyn tokens + <eod><boa> +
+        # variable-length action tokens + <eoa>
         logits_processor = [
             NavsimDynActionGrammarLogitsProcessor(
                 bod_id=bod_token_id,
@@ -275,25 +286,17 @@ def main():
                 action_start=action_start,
                 action_end=action_end,
                 expected_dyn_tokens=expected_dyn_tokens,
-                max_action_tokens=15,  # 建议与训练/FAST decode一致；如你要更长可改
-                min_action_tokens=2,  # 防止空 action；如允许空可设 0
+                max_action_tokens=15,  # Recommended to stay consistent with training / FAST decoding
+                min_action_tokens=2,  # Prevent empty actions; set to 0 if empty actions should be allowed
             )
         ]
     else:
-        # 非 dyn：保持你原来的简单 band 约束（action vocab + <eoa>）
+        # Non-dyn case: keep the original simple band constraint
+        # (action vocab + <eoa>)
         allowed_token_ids = list(range(action_start, action_end + 1)) + [eoa_token_id]
         logits_processor = [ActionIDConstraintLogitsProcessor(allowed_token_ids)]
 
-    if data_args.data_type == "navsim" or data_args.data_type == "navsim_vava":
-        dataset = Emu3Driving_Navsim_2VA_Dataset(data_args, tokenizer=tokenizer)
-    elif data_args.data_type == "navsim_vava_query":
-        dataset = Emu3Driving_Navsim_2VA_Query_Dataset(data_args, tokenizer=tokenizer)
-    elif data_args.data_type == "navsim_2dyna":
-        dataset = Emu3Driving_Navsim_2VDynA_Dataset(data_args, tokenizer=tokenizer)
-    elif data_args.data_type == "navsim_2dyna_query":
-        dataset = Emu3Driving_Navsim_2VDynA_Query_Dataset(data_args, tokenizer=tokenizer)
-    else:
-        raise NotImplementedError
+    dataset = Emu3Driving_Navsim_2VDynA_Query_Dataset(data_args, tokenizer=tokenizer)
 
     sampler = DistributedSampler(
         dataset, num_replicas=world_size, rank=rank, shuffle=False
