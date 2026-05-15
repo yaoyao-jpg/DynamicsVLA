@@ -1,4 +1,4 @@
-# DynVLA: Learning World Dynamics for Action Reasoning in Autonomous Driving
+# DynVLA: Learning World Dynamics for Action Reasoning in Autonomous Driving (ICML 2026)
 
 <div align="center">
 

@@ -17,7 +17,6 @@ import matplotlib.pyplot as plt
 import sys
 import copy
 
-from models.tokenizer.action_tokenizer import ActionTokenizer
 from transformers import AutoModel, AutoImageProcessor, GenerationConfig, AutoProcessor
 from torch.utils.data import Subset
 
@@ -73,16 +72,8 @@ class Emu3SFTDataset(Dataset):
 
         self.driving = args.driving if hasattr(args, "driving") else False
 
-        if self.raw_image:
-            self.vision_hub = "/share/project/yuqi.wang/OmniSim/pretrain/Emu3-VisionVQ"
-            self.image_processor = AutoImageProcessor.from_pretrained(self.vision_hub, trust_remote_code=True)
-            self.image_tokenizer = AutoModel.from_pretrained(self.vision_hub, trust_remote_code=True)
-            self.image_processor.min_pixels = 80 * 80
-        if self.actions_format == "openvla":
-            self.action_tokenizer = ActionTokenizer(tokenizer, bins=256, min_action=-1.0, max_action=1.0)
-        elif self.actions_format == "fast":
-            self.fast_path = args.action_tokenizer_path
-            self.action_tokenizer = AutoProcessor.from_pretrained(self.fast_path, trust_remote_code=True)
+        self.fast_path = args.action_tokenizer_path
+        self.action_tokenizer = AutoProcessor.from_pretrained(self.fast_path, trust_remote_code=True)
 
     def __len__(self):
         return len(self.data)

@@ -78,9 +78,6 @@ if is_flash_attn_2_available():
 import sys
 
 
-sys.path.append("/share/project/yuqi.wang/OmniSim")
-from models.policy_head.noise_schedulers import FlowMatchingScheduler
-
 # This makes `_prepare_4d_causal_attention_mask` a leaf function in the FX graph.
 # It means that the function will not be traced through and simply appear as a node in the graph.
 if is_torch_fx_available():
