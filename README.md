@@ -11,6 +11,8 @@ Xiaoman Wang, Jierui Liu, Lu Hou, Lue Fan†, Zhaoxiang Zhang†, Tieniu Tan**
 
 DynVLA introduces **Dynamics Chain-of-Thought (Dynamics CoT)** for autonomous driving Vision-Language-Action models, enabling compact and efficient reasoning over future world dynamics before action generation.
 
+This branch provides the Emu3-backbone code. For the Qwen-backbone code, please see the `qwen` branch.
+
 - 🌐 **Project Page:** https://yaoyao-jpg.github.io/dynvla/  
 - 📄 **arXiv:** https://arxiv.org/abs/2603.11041  
 
